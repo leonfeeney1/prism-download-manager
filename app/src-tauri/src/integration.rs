@@ -1,7 +1,7 @@
 //! Browser integration: native messaging host registration and status.
 
 use prism_native_host::registration::{self, Browser, Locations, RegisterOptions};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf, Prefix};
 use tauri::{AppHandle, Manager};
 
 /// The host executable shipped next to the app binary.
@@ -21,6 +21,10 @@ pub fn bundled_host_path() -> PathBuf {
 /// every run, so the host is copied to a stable location in the data dir and the
 /// AppImage path is recorded in `<data dir>/app-path` for the host to start the app.
 pub fn host_path() -> PathBuf {
+    // Microsoft Store install: the alias keeps its path when the Store updates the package.
+    if let Some(alias) = crate::packaged::host_alias() {
+        return alias;
+    }
     let bundled = bundled_host_path();
     if let Some(appimage) = std::env::var_os("APPIMAGE") {
         let data = prism_core::paths::data_dir();
@@ -44,22 +48,41 @@ pub fn host_path() -> PathBuf {
     bundled
 }
 
+/// Whether the host is there. An app execution alias (Store installs) is a reparse point that
+/// `exists()` can't follow, so it counts when the link itself is present.
+fn host_present(host: &std::path::Path) -> bool {
+    host.exists() || std::fs::symlink_metadata(host).is_ok()
+}
+
+/// Where registration writes and checks. A Store install keeps the browsers' manifests in its
+/// LocalCache folder (see `packaged::native_messaging_dir`); other builds use the defaults.
+fn locations() -> Locations {
+    Locations {
+        manifest_dir: crate::packaged::native_messaging_dir(),
+        ..Locations::default()
+    }
+}
+
 /// Register the host for every supported browser (idempotent).
 pub fn register() -> Result<serde_json::Value, String> {
     let host = host_path();
-    if !host.exists() {
+    if !host_present(&host) {
         return Err(format!("Native host not found at {}", host.display()));
     }
-    registration::register(&RegisterOptions::new(&host)).map_err(|e| e.to_string())?;
+    let opts = RegisterOptions {
+        locations: locations(),
+        ..RegisterOptions::new(&host)
+    };
+    registration::register(&opts).map_err(|e| e.to_string())?;
     Ok(status())
 }
 
 pub fn status() -> serde_json::Value {
     let host = host_path();
-    let browsers = registration::status(&Browser::ALL, &host, &Locations::default());
+    let browsers = registration::status(&Browser::ALL, &host, &locations());
     serde_json::json!({
+        "hostExists": host_present(&host),
         "hostPath": host,
-        "hostExists": host.exists(),
         "browsers": browsers,
         "extensionId": prism_native_host::CHROME_EXTENSION_ID,
         "firefoxExtensionId": prism_native_host::FIREFOX_EXTENSION_ID,
@@ -95,9 +118,19 @@ pub fn extension_folder(app: &AppHandle, firefox: bool) -> Option<PathBuf> {
         }
         None => dir,
     };
-    let s = dir.to_string_lossy();
-    // `canonicalize` on Windows yields `\?\C:\...`, which file dialogs don't accept.
-    Some(PathBuf::from(s.strip_prefix(r"\?\").unwrap_or(&s)))
+    Some(file_dialog_path(dir))
+}
+
+fn file_dialog_path(path: PathBuf) -> PathBuf {
+    // Strip the Windows verbatim prefix from drive and UNC paths before showing or copying them.
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return path;
+    };
+    match (prefix.kind(), path.to_str()) {
+        (Prefix::VerbatimDisk(_), Some(text)) => PathBuf::from(&text[4..]),
+        (Prefix::VerbatimUNC(_, _), Some(text)) => PathBuf::from(format!(r"\\{}", &text[8..])),
+        _ => path,
+    }
 }
 
 /// Where the browser loads the extension from when not straight from the app's resources:
@@ -136,14 +169,14 @@ pub fn open_browser(browser: &str) -> Result<(), String> {
 /// Prism's extension in the Chrome Web Store (Chrome, Edge, Brave, Opera, Vivaldi, Chromium).
 pub const EXTENSION_STORE_URL: &str = "https://chromewebstore.google.com/detail/prism-download-manager/mmcdeiglkbfbicdjboocmhehodogilfl";
 
-/// Prism's add-on in Firefox Add-ons (Firefox, Zen).
+/// Prism's add-on in Firefox Add-ons (Firefox, Zen, Waterfox).
 pub const FIREFOX_ADDON_URL: &str =
     "https://addons.mozilla.org/firefox/addon/prism-download-manager/";
 
-/// Where `browser` gets Prism's extension: Firefox Add-ons for Firefox and Zen, else the Chrome
+/// Where `browser` gets Prism's extension: Firefox Add-ons for Firefox, Zen and Waterfox, else the Chrome
 /// Web Store.
 pub fn store_url(browser: &str) -> &'static str {
-    if matches!(browser, "firefox" | "zen") {
+    if matches!(browser, "firefox" | "zen" | "waterfox") {
         FIREFOX_ADDON_URL
     } else {
         EXTENSION_STORE_URL
@@ -191,6 +224,9 @@ fn launch(browser: &str, url: Option<&str>) -> std::io::Result<()> {
         "vivaldi" => app_path("vivaldi.exe"),
         "opera" => app_path("opera.exe"),
         "firefox" => app_path("firefox.exe"),
+        "waterfox" => {
+            app_path("waterfox.exe").or_else(|| under("ProgramFiles", r"Waterfox\waterfox.exe"))
+        }
         _ => app_path("chrome.exe"),
     }
     .ok_or_else(|| std::io::Error::other(format!("{browser} is not installed")))?;
@@ -210,6 +246,7 @@ fn launch(browser: &str, url: Option<&str>) -> std::io::Result<()> {
         "chromium" => &["Chromium"],
         "helium" => &["Helium"],
         "firefox" => &["Firefox"],
+        "waterfox" => &["Waterfox"],
         // Zen.app (older releases: "Zen Browser.app").
         "zen" => &["Zen", "Zen Browser"],
         _ => &["Google Chrome"],
@@ -236,18 +273,20 @@ fn launch(browser: &str, url: Option<&str>) -> std::io::Result<()> {
         "chromium" => &["chromium", "chromium-browser"],
         "helium" => &["helium", "helium-browser"],
         "firefox" => &["firefox"],
+        "waterfox" => &["waterfox", "waterfox-g"],
         "zen" => &["zen-browser", "zen"],
         _ => &["google-chrome", "google-chrome-stable"],
     };
     let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
     for exe in candidates {
-        match std::process::Command::new(exe)
-            .args(url)
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
+            .stderr(std::process::Stdio::null());
+        // The browser with the system's libraries, not the AppImage's (#343).
+        prism_core::platform::use_system_env(&mut cmd);
+        match cmd.spawn() {
             Ok(mut child) => {
                 // Reap it (a browser that hands the URL to a running instance exits at once).
                 std::thread::spawn(move || child.wait());
@@ -298,10 +337,39 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    #[cfg(windows)]
+    #[test]
+    fn browser_file_dialog_uses_standard_windows_paths() {
+        use super::file_dialog_path;
+        use std::path::PathBuf;
+
+        for (input, expected) in [
+            (
+                r"\\?\C:\Prism 日本語\extension\chromium",
+                r"C:\Prism 日本語\extension\chromium",
+            ),
+            (
+                r"\\?\UNC\server\share\Prism\extension\firefox",
+                r"\\server\share\Prism\extension\firefox",
+            ),
+            (
+                r"C:\Prism\extension\chromium",
+                r"C:\Prism\extension\chromium",
+            ),
+            (r"\\?\Volume{1234}\Prism", r"\\?\Volume{1234}\Prism"),
+        ] {
+            assert_eq!(
+                file_dialog_path(PathBuf::from(input)),
+                PathBuf::from(expected)
+            );
+        }
+    }
+
     #[test]
     fn firefox_and_zen_get_firefox_add_ons() {
         assert_eq!(store_url("firefox"), FIREFOX_ADDON_URL);
         assert_eq!(store_url("zen"), FIREFOX_ADDON_URL);
+        assert_eq!(store_url("waterfox"), FIREFOX_ADDON_URL);
         for b in [
             "chrome", "edge", "brave", "opera", "vivaldi", "helium", "chromium",
         ] {

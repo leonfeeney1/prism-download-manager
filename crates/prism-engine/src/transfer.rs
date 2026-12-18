@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::checksum;
+use crate::encoding;
 use crate::error::EngineError;
 use crate::filename::{self, numbered_name, part_path_for};
 use crate::job::{JobShared, StopReason};
@@ -162,9 +163,42 @@ fn place_file(
         }
     }
 }
+fn parse_server_timestamp(s: &str) -> Option<std::time::SystemTime> {
+    let s = s.trim();
+    // HTTP Last-Modified (RFC 2822, e.g. "Wed, 21 Oct 2015 07:28:00 GMT")
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
+        return Some(dt.into());
+    }
+    // FTP MDTM (UTC without timezone, e.g. "2015-10-21 07:28:00" or "2015-10-21T07:28:00")
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(ndt.and_utc().into());
+        }
+    }
+    None
+}
 
-/// Finishes a segmented download: closes the writer (flush + fsync), checks the size,
-/// verifies the checksum and renames the part file.
+fn apply_server_timestamp(path: &Path, raw: &str) -> std::io::Result<()> {
+    let Some(ts) = parse_server_timestamp(raw) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unrecognized timestamp format: {raw}"),
+        ));
+    };
+    let times = std::fs::FileTimes::new().set_modified(ts);
+    #[cfg(windows)]
+    let times = {
+        use std::os::windows::fs::FileTimesExt;
+        times.set_created(ts)
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_times(times)
+}
+
+/// Finishes a segmented download: closes the writer (flush + fsync), checks the size, undoes a
+/// `Content-Encoding` the server applied (#290), verifies the checksum and renames the part file.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize(
     job: &Arc<JobShared>,
@@ -174,11 +208,12 @@ pub(crate) async fn finalize(
     expected_size: Option<u64>,
     conflict: ConflictPolicy,
     checksum: Option<&ExpectedChecksum>,
+    use_server_timestamp: bool,
     transferred: u64,
     run_started: Instant,
 ) -> Result<Completed, EngineError> {
     job.set_state(DownloadState::Finalizing);
-    writer.close().await?;
+    writer.close(true).await?;
     let size = std::fs::metadata(part_path)
         .map_err(|e| EngineError::from_io(&e, 0))?
         .len();
@@ -189,31 +224,93 @@ pub(crate) async fn finalize(
             "file has {size} bytes, expected {expected}"
         )));
     }
-    let actual = match checksum {
-        Some(c) => {
-            let (p, algo) = (part_path.to_path_buf(), c.algo);
-            let digest = tokio::task::spawn_blocking(move || checksum::hash_file(&p, algo))
+    // The size above counts the bytes as sent; the checksum and the file are the decoded ones.
+    // The decoded copy is what gets placed; the part file stays until that worked.
+    let coding = job
+        .meta()
+        .content_encoding
+        .as_deref()
+        .and_then(encoding::Coding::parse);
+    let decoded = match coding {
+        Some(c) if !encoding::stays_encoded(final_path) => {
+            let p = part_path.to_path_buf();
+            match tokio::task::spawn_blocking(move || encoding::decode_copy(&p, c))
                 .await
                 .map_err(EngineError::internal)?
-                .map_err(|e| EngineError::from_io(&e, 0))?;
-            Some((checksum::normalize_hex(&c.hex), digest))
+                .map_err(|e| EngineError::from_io(&e, 0))?
+            {
+                encoding::Decoded::Copy { path, size } => Some((path, size)),
+                encoding::Decoded::AsIs => None,
+            }
+        }
+        _ => None,
+    };
+    let (source, size) = match &decoded {
+        Some((path, size)) => (path.as_path(), *size),
+        None => (part_path, size),
+    };
+    let actual = match checksum {
+        Some(c) => {
+            let (p, algo, hashing) = (source.to_path_buf(), c.algo, job.clone());
+            let digest = tokio::task::spawn_blocking(move || {
+                checksum::hash_file(&p, algo, || {
+                    matches!(hashing.stop_reason(), Some(StopReason::Cancel { .. }))
+                })
+            })
+            .await;
+            let digest = check_cancelled(job, part_path).and_then(|()| {
+                digest
+                    .map_err(EngineError::internal)?
+                    .map_err(|e| EngineError::from_io(&e, 0))
+            });
+            match digest {
+                Ok(digest) => Some((checksum::normalize_hex(&c.hex), digest)),
+                Err(e) => {
+                    discard_copy(&decoded);
+                    return Err(e);
+                }
+            }
         }
         None => None,
     };
-    let path = place_file(part_path, final_path, conflict)?;
+    // Compare before placing the file: with Overwrite a corrupt download must not replace the
+    // existing file. The rejected bytes stay under the part file's name.
+    if let Some((expected, actual)) = actual
+        && expected != actual
+    {
+        discard_copy(&decoded);
+        return Err(EngineError::ChecksumMismatch {
+            expected,
+            actual,
+            path: part_path.to_path_buf(),
+        });
+    }
+    // Moving the file into place is the commit point: a cancel before it keeps the
+    // destination as it was.
+    let placed =
+        check_cancelled(job, part_path).and_then(|()| place_file(source, final_path, conflict));
+    let path = match placed {
+        Ok(path) => path,
+        Err(e) => {
+            discard_copy(&decoded);
+            return Err(e);
+        }
+    };
+    if decoded.is_some() {
+        let _ = std::fs::remove_file(part_path);
+    }
     {
         let mut m = job.meta();
         m.final_path = Some(path.clone());
         m.total = Some(size);
     }
-    if let Some((expected, actual)) = actual
-        && expected != actual
-    {
-        return Err(EngineError::ChecksumMismatch {
-            expected,
-            actual,
-            path,
-        });
+    if use_server_timestamp {
+        let last_modified = job.meta().last_modified.clone();
+        if let Some(lm) = last_modified
+            && let Err(e) = apply_server_timestamp(&path, &lm)
+        {
+            tracing::warn!("could not apply server timestamp ({lm}): {e}");
+        }
     }
     Ok(Completed {
         path,
@@ -224,6 +321,24 @@ pub(crate) async fn finalize(
         extra_files: Vec::new(),
         warning: None,
     })
+}
+
+/// `Err(Cancelled)` once the job was cancelled (removing the part file when asked to).
+fn check_cancelled(job: &JobShared, part_path: &Path) -> Result<(), EngineError> {
+    if let Some(StopReason::Cancel { delete_file }) = job.stop_reason() {
+        if delete_file {
+            let _ = std::fs::remove_file(part_path);
+        }
+        return Err(EngineError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Removes a decoded copy that won't be placed; the part file it came from is kept.
+fn discard_copy(decoded: &Option<(PathBuf, u64)>) {
+    if let Some((path, _)) = decoded {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Paths of the part and final file.
@@ -243,7 +358,13 @@ pub(crate) async fn end_job(
     run_started: Instant,
 ) -> (Result<Completed, EngineError>, Option<ResumeState>) {
     let total = job.meta().total;
-    match outcome {
+    // The supervisor's outcome is a snapshot: a cancel requested since then wins over a
+    // pause, an error or a completion that is not in place yet.
+    let outcome = match job.stop_reason() {
+        Some(cancel @ StopReason::Cancel { .. }) => Ok(Outcome::Stopped(cancel)),
+        _ => outcome,
+    };
+    let error = match outcome {
         Ok(Outcome::Completed) => {
             let r = finalize(
                 job,
@@ -253,58 +374,128 @@ pub(crate) async fn end_job(
                 total,
                 req.destination.conflict,
                 req.checksum.as_ref(),
+                req.use_server_timestamp,
                 transferred,
                 run_started,
             )
             .await;
-            (r, None)
-        }
-        Ok(Outcome::Stopped(StopReason::Pause)) => {
-            let state = writer
-                .flush(true)
-                .await
-                .ok()
-                .and_then(|segs| job.build_resume(segs));
-            let closed = writer.close().await;
-            match closed {
-                Ok(()) => (Err(EngineError::Paused), state),
-                Err(e) => (Err(e), state),
+            if let Ok(c) = &r
+                && req.mark_of_the_web
+            {
+                // After a redirect the file came from where it ended up, which is what
+                // SmartScreen should judge.
+                let host = job.meta().final_url.clone();
+                let host = host.as_ref().unwrap_or(&req.url);
+                crate::zone::mark(&c.path, host, req.referer.as_deref());
             }
+            // Cancelled while finalizing without deleting: the part file stays resumable.
+            let state = match (&r, job.stop_reason()) {
+                (Err(EngineError::Cancelled), Some(StopReason::Cancel { delete_file: false })) => {
+                    job.resume_state()
+                }
+                _ => None,
+            };
+            return (r, state);
         }
         Ok(Outcome::Stopped(StopReason::Cancel { delete_file: true })) => {
             // Nothing to keep: no flush or fsync of data that is deleted right away.
             writer.discard().await;
             let _ = std::fs::remove_file(&paths.part);
-            (Err(EngineError::Cancelled), None)
+            return (Err(EngineError::Cancelled), None);
         }
-        Ok(Outcome::Stopped(StopReason::Cancel { delete_file: false })) => {
-            let state = writer
-                .flush(true)
-                .await
-                .ok()
-                .and_then(|segs| job.build_resume(segs));
-            let _ = writer.close().await;
-            (Err(EngineError::Cancelled), state)
-        }
+        Ok(Outcome::Stopped(StopReason::Pause)) => EngineError::Paused,
+        Ok(Outcome::Stopped(StopReason::Cancel { delete_file: false })) => EngineError::Cancelled,
         Err(e) => {
             if e == EngineError::LinkExpired {
                 job.emit(DownloadEvent::LinkExpired);
             }
-            // Keep what we have so the download can be resumed (e.g. after refreshing the link).
-            let state = writer
-                .flush(true)
-                .await
-                .ok()
-                .and_then(|segs| job.build_resume(segs));
-            let _ = writer.close().await;
-            (Err(e), state)
+            e
         }
+    };
+    // Keep what we have so the download can be resumed (after a pause, or e.g. after
+    // refreshing the link).
+    let state = writer
+        .flush(true)
+        .await
+        .ok()
+        .and_then(|segs| job.build_resume(segs));
+    let closed = writer.close(false).await;
+    // A cancel can also arrive while the writer flushes.
+    match job.stop_reason() {
+        Some(StopReason::Cancel { delete_file: true }) => {
+            let _ = std::fs::remove_file(&paths.part);
+            (Err(EngineError::Cancelled), None)
+        }
+        Some(StopReason::Cancel { delete_file: false }) => (Err(EngineError::Cancelled), state),
+        _ => match (error, closed) {
+            (EngineError::Paused, Err(e)) => (Err(e), state),
+            (error, _) => (Err(error), state),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segmented::table::SegmentTable;
+
+    fn job_and_writer(part: &Path) -> (Arc<JobShared>, Arc<Writer>) {
+        let file = storage::create_part_file(part, Some(1024), true).unwrap();
+        let table = Arc::new(SegmentTable::new(Some(1024), 1024, true));
+        let budget = Arc::new(tokio::sync::Semaphore::new(1 << 20));
+        let writer = Writer::spawn(file, table, budget, 1 << 20, 64 << 10).unwrap();
+        let url = url::Url::parse("http://example.test/file").unwrap();
+        let (job, _) = JobShared::new(url, crate::resume::ResumeKind::Http, 0);
+        (job, writer)
+    }
+
+    #[tokio::test]
+    async fn cancel_wins_over_an_already_captured_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("test.bin.prismpart");
+        let paths = Paths {
+            part: part.clone(),
+            final_path: dir.path().join("test.bin"),
+        };
+        let (job, writer) = job_and_writer(&part);
+        let req = DownloadRequest::new(job.meta().url.clone(), dir.path());
+        job.request_stop(StopReason::Pause);
+        let outcome = Ok(Outcome::Stopped(StopReason::Pause));
+        job.request_stop(StopReason::Cancel { delete_file: true });
+        let (result, state) =
+            end_job(&job, &writer, &paths, outcome, &req, 0, Instant::now()).await;
+        assert_eq!(result.unwrap_err(), EngineError::Cancelled);
+        assert!(state.is_none());
+        assert!(!part.exists(), "cancel after pause deletes the part file");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_rename_keeps_the_existing_destination() {
+        for delete_file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let part = dir.path().join("file.bin.prismpart");
+            let target = dir.path().join("file.bin");
+            std::fs::write(&target, b"previous file").unwrap();
+            let (job, writer) = job_and_writer(&part);
+            job.request_stop(StopReason::Cancel { delete_file });
+            let result = finalize(
+                &job,
+                &writer,
+                &part,
+                &target,
+                Some(1024),
+                ConflictPolicy::Overwrite,
+                None,
+                false,
+                0,
+                Instant::now(),
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), EngineError::Cancelled);
+            assert_eq!(std::fs::read(&target).unwrap(), b"previous file");
+            assert_eq!(part.exists(), !delete_file);
+        }
+    }
 
     #[test]
     fn destination_policies() {
@@ -379,5 +570,32 @@ mod tests {
         d.file_name = Some("x:y?.txt".into());
         let s = prepare_destination(&d, "ignored", ".prismpart", None, None).unwrap();
         assert_eq!(s.final_path, dir.path().join("x_y_.txt"));
+    }
+
+    #[test]
+    fn server_timestamps_are_read() {
+        // #116: HTTP Last-Modified and FTP MDTM.
+        let t = |s: &str| {
+            parse_server_timestamp(s)
+                .map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs())
+        };
+        assert_eq!(t("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480));
+        assert_eq!(t("2015-10-21 07:28:00"), Some(1_445_412_480));
+        assert_eq!(t("2015-10-21T07:28:00"), Some(1_445_412_480));
+        assert_eq!(t("yesterday"), None);
+    }
+
+    #[test]
+    fn a_server_timestamp_goes_on_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.bin");
+        std::fs::write(&f, b"x").unwrap();
+        apply_server_timestamp(&f, "Wed, 21 Oct 2015 07:28:00 GMT").unwrap();
+        let m = std::fs::metadata(&f).unwrap().modified().unwrap();
+        assert_eq!(
+            m.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            1_445_412_480
+        );
+        assert!(apply_server_timestamp(&f, "nonsense").is_err());
     }
 }

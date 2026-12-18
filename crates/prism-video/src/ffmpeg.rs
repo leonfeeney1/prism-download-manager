@@ -9,7 +9,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Result, VideoError};
-use crate::model::{AudioFormat, Chapter, Container};
+use crate::model::{AudioFormat, Chapter, Container, SubtitleFiles};
 use crate::plan::StreamRole;
 use crate::process::{self, Spawned};
 use crate::progress::{FfmpegProgress, Stage, YtProgress};
@@ -80,6 +80,9 @@ pub struct PostProcess {
     pub embed_chapters: bool,
     /// Keep subtitle files next to the output (`<stem>.<lang>.<ext>`).
     pub write_subtitles: bool,
+    /// Format of those files.
+    #[serde(default)]
+    pub subtitle_format: SubtitleFiles,
     /// Keep the thumbnail next to the output (`<stem>.jpg`).
     pub write_thumbnail: bool,
     /// Fetch SponsorBlock segments and add them as chapters.
@@ -231,6 +234,7 @@ pub fn iso639_2(lang: &str) -> String {
         "hi" => "hin",
         "uk" => "ukr",
         "el" => "gre",
+        "hy" => "arm",
         "ro" => "rum",
         "bg" => "bul",
         "hr" => "hrv",
@@ -268,6 +272,97 @@ fn is_opus(codec: Option<&str>) -> bool {
 
 fn s(v: impl Into<String>) -> String {
     v.into()
+}
+
+/// Muxer options for every MP4/M4A/MOV file Prism writes. ffmpeg 9.1 stopped defaulting the
+/// movie timescale to 1000; on a long file the auto value makes 64-bit edit lists, which
+/// Apple's players truncate (audio stops after ~5 min, #241). An ffmpeg older than 5.0 doesn't
+/// know the option (and writes 1000 by itself): [`run_ffmpeg`] leaves it out there.
+pub(crate) fn mov_flags() -> [String; 4] {
+    ["-movie_timescale", "1000", "-movflags", "+faststart"].map(s)
+}
+
+/// Whether `ffmpeg`'s MP4 muxer knows `-movie_timescale` (ffmpeg 5.0 and newer). An older one
+/// (Ubuntu 22.04 ships 4.4) stops at the unknown option, and writes 1000 by itself anyway.
+/// The answer is kept per executable; a failed check isn't kept.
+pub(crate) async fn knows_movie_timescale(ffmpeg: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, bool>>> = LazyLock::new(Default::default);
+    if let Some(known) = KNOWN.lock().ok().and_then(|k| k.get(ffmpeg).copied()) {
+        return known;
+    }
+    let Ok(out) = process::command(ffmpeg)
+        .args(["-hide_banner", "-h", "muxer=mp4"])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    let known = muxer_help_knows_movie_timescale(&out.stdout)
+        || muxer_help_knows_movie_timescale(&out.stderr);
+    if let Ok(mut k) = KNOWN.lock() {
+        k.insert(ffmpeg.to_path_buf(), known);
+    }
+    known
+}
+
+pub(crate) fn muxer_help_knows_movie_timescale(help: &[u8]) -> bool {
+    String::from_utf8_lossy(help).contains("-movie_timescale")
+}
+
+/// yt-dlp's own ffmpeg steps that write an MP4 or M4A (merging, remuxing, metadata, subtitles,
+/// SponsorBlock cuts, fixups).
+const YTDLP_MP4_STEPS: [&str; 12] = [
+    "Merger",
+    "VideoRemuxer",
+    "ExtractAudio",
+    "Metadata",
+    "EmbedSubtitle",
+    "EmbedThumbnail",
+    "ModifyChapters",
+    "FixupM3u8",
+    "FixupM4a",
+    "FixupTimestamp",
+    "FixupDuration",
+    "FixupDuplicateMoov",
+];
+
+/// The yt-dlp arguments that pin the movie timescale of an MP4/M4A yt-dlp writes itself (the
+/// fallback path, #241); nothing for a job that writes another format.
+pub(crate) fn ytdlp_movie_timescale_args(job_args: &[String]) -> Vec<String> {
+    let writes_mp4 = job_args.windows(2).any(|w| {
+        matches!(
+            (w[0].as_str(), w[1].as_str()),
+            ("--merge-output-format", "mp4") | ("--audio-format", "m4a")
+        )
+    });
+    if !writes_mp4 {
+        return Vec::new();
+    }
+    YTDLP_MP4_STEPS
+        .iter()
+        .flat_map(|step| {
+            [
+                s("--postprocessor-args"),
+                format!("{step}+ffmpeg_o:-movie_timescale 1000"),
+            ]
+        })
+        .collect()
+}
+
+/// `args` without `-movie_timescale <n>`, for an ffmpeg that doesn't know the option.
+pub(crate) fn without_movie_timescale(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "-movie_timescale" {
+            it.next();
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
 }
 
 /// `-ss <offset> -t <length>` before an input a part is cut out of (nothing for a whole video).
@@ -368,7 +463,7 @@ pub fn build_ffmpeg_args(job: &PostProcess, inp: &FfmpegInputs, out_tmp: &Path) 
                         format!("{}k", conv.bitrate_kbps.unwrap_or(256)),
                     ]);
                 }
-                a.extend([s("-movflags"), s("+faststart")]);
+                a.extend(mov_flags());
             }
             AudioFormat::Opus => {
                 if is_opus(src_codec) && conv.bitrate_kbps.is_none() {
@@ -482,7 +577,7 @@ pub fn build_ffmpeg_args(job: &PostProcess, inp: &FfmpegInputs, out_tmp: &Path) 
     }
     push_meta_maps(&mut a, job, meta, true);
     if container == Container::Mp4 {
-        a.extend([s("-movflags"), s("+faststart")]);
+        a.extend(mov_flags());
     }
     let fmt = match container {
         Container::Mp4 => "mp4",
@@ -542,6 +637,14 @@ pub(crate) async fn run_ffmpeg(
     progress: Option<&UnboundedSender<YtProgress>>,
     cancel: &CancellationToken,
 ) -> Result<()> {
+    let older;
+    let args =
+        if args.iter().any(|a| a == "-movie_timescale") && !knows_movie_timescale(ffmpeg).await {
+            older = without_movie_timescale(args);
+            &older[..]
+        } else {
+            args
+        };
     let mut cmd = process::command(ffmpeg);
     cmd.args(args);
     let mut sp = Spawned::spawn(&mut cmd)?;
@@ -639,6 +742,28 @@ pub(crate) async fn prepare_thumbnail(
     ];
     run_ffmpeg(ffmpeg, &args, None, Stage::EmbeddingThumbnail, None, cancel).await?;
     Ok((out, true))
+}
+
+/// Writes a subtitle file (WebVTT, ASS…) as SubRip.
+async fn subtitle_to_srt(
+    ffmpeg: &Path,
+    src: &Path,
+    dest: &Path,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let args = vec![
+        s("-hide_banner"),
+        s("-nostdin"),
+        s("-y"),
+        s("-loglevel"),
+        s("error"),
+        s("-i"),
+        src.to_string_lossy().into_owned(),
+        s("-f"),
+        s("srt"),
+        dest.to_string_lossy().into_owned(),
+    ];
+    run_ffmpeg(ffmpeg, &args, None, Stage::EmbeddingSubtitles, None, cancel).await
 }
 
 /// How a part's video is encoded again so that it starts on the exact frame: with x264 (VP9 for
@@ -817,12 +942,18 @@ pub(crate) async fn postprocess(
         for (p, lang, _) in &subtitles {
             let sext = p
                 .extension()
-                .map(|e| e.to_string_lossy().into_owned())
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_else(|| "vtt".into());
-            let dest = with_suffix(
-                &job.output_path,
-                &format!(".{}.{sext}", lang.as_deref().unwrap_or("und")),
-            );
+            let lang = lang.as_deref().unwrap_or("und");
+            if job.subtitle_format == SubtitleFiles::Srt && sext != "srt" {
+                let dest = with_suffix(&job.output_path, &format!(".{lang}.srt"));
+                if subtitle_to_srt(ffmpeg, p, &dest, cancel).await.is_ok() {
+                    continue;
+                }
+                // ffmpeg couldn't read it: the file as the site gave it is better than none.
+                let _ = tokio::fs::remove_file(&dest).await;
+            }
+            let dest = with_suffix(&job.output_path, &format!(".{lang}.{sext}"));
             let _ = tokio::fs::copy(p, &dest).await;
         }
     }
@@ -857,4 +988,57 @@ pub(crate) async fn postprocess(
         });
     }
     Ok(job.output_path.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn movie_timescale_is_dropped_for_an_older_ffmpeg() {
+        let args = ["-i", "a.mp4", "-c", "copy"]
+            .into_iter()
+            .map(s)
+            .chain(mov_flags())
+            .chain([s("o.mp4")])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            without_movie_timescale(&args),
+            [
+                "-i",
+                "a.mp4",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "o.mp4"
+            ]
+        );
+        // ffmpeg 5.0+ lists the option in the muxer's help; 4.4 doesn't.
+        assert!(muxer_help_knows_movie_timescale(
+            b"  -movie_timescale   <int>   E.......... set movie timescale (from 1 to INT_MAX) (default 0)"
+        ));
+        assert!(!muxer_help_knows_movie_timescale(
+            b"Muxer mp4 [MP4 (MPEG-4 Part 14)]:
+  -movflags   <flags>  E.........."
+        ));
+    }
+
+    #[test]
+    fn ytdlp_pins_the_movie_timescale_of_mp4_and_m4a_only() {
+        let job = |xs: &[&str]| xs.iter().map(|x| s(*x)).collect::<Vec<_>>();
+        let mp4 = ytdlp_movie_timescale_args(&job(&["--merge-output-format", "mp4", "-N", "4"]));
+        assert_eq!(mp4.len(), 2 * YTDLP_MP4_STEPS.len());
+        assert_eq!(
+            &mp4[..2],
+            [
+                "--postprocessor-args",
+                "Merger+ffmpeg_o:-movie_timescale 1000"
+            ]
+        );
+        assert!(mp4.contains(&s("VideoRemuxer+ffmpeg_o:-movie_timescale 1000")));
+        assert!(!ytdlp_movie_timescale_args(&job(&["-x", "--audio-format", "m4a"])).is_empty());
+        assert!(ytdlp_movie_timescale_args(&job(&["--merge-output-format", "mkv"])).is_empty());
+        assert!(ytdlp_movie_timescale_args(&job(&["-x", "--audio-format", "mp3"])).is_empty());
+    }
 }

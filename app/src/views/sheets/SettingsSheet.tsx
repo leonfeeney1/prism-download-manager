@@ -1,63 +1,165 @@
 import { checkForUpdates } from "../UpdateBanner";
+import { SIDEBAR_SECTIONS } from "../Sidebar";
+import { TOOLBAR_TOOLS } from "../Toolbar";
 import { BrowserConnect, useExtensionStatus } from "../BrowserConnect";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ListField, NumberField, RateField, Row, Segmented, Select, Slider, Switch, TextField } from "../../components/Controls";
-import { BrandTile } from "../../components/LogoMark";
+import { ColorPicker } from "../../components/ColorPicker";
+import { BrandTile, LogoMark } from "../../components/LogoMark";
 import { Icon, type IconName } from "../../design/icons";
 import { type DeepPartial, patchSettings } from "../../lib/actions";
 import { api, type IntegrationStatus, type ToolStatus } from "../../lib/api";
-import { formatDate } from "../../lib/format";
-import { LANGUAGES, t, tk } from "../../lib/i18n";
+import { inkOn, parseHex, setCustomAccent } from "../../lib/color";
+import { formatAgo, formatDate, formatScheduleDateTime } from "../../lib/format";
+import { getLanguage, getLocale, LANGUAGES, t, tk } from "../../lib/i18n";
 import { needsRepair } from "../../lib/integration";
-import { openUrl, REPO_URL } from "../../lib/links";
+import { neverOpens, normalizeType } from "../../lib/openTypes";
+import { DISCORD_URL, openUrl, REPO_URL } from "../../lib/links";
 import { categoryIcon, displayName } from "../../lib/present";
-import { COMPLETE_SOUNDS } from "../../lib/sounds";
+import { COMPLETE_SOUNDS, SOUND_FILE_EXTENSIONS } from "../../lib/sounds";
 import { playSound, useApp } from "../../lib/store";
-import type { BrowserStatus, LanStatus, Settings } from "../../lib/types";
+import type { BrowserStatus, Calendar, LanStatus, Settings } from "../../lib/types";
 import { attempt, toast, useUi } from "../../lib/ui";
-import { pickFile, pickFolder, pickSavePath, copyText } from "../../lib/win";
+import { copyText, pickFile, pickFolder, pickSavePath } from "../../lib/win";
 import { scheduleSummary } from "./SchedulerSheet";
+import { StatisticsSection } from "./StatisticsSection";
+import { IS_LINUX, IS_MAC, IS_WINDOWS, keyLabel } from "../../lib/platform";
+import { demoHost } from "../../lib/demoHost";
+import { versionNewer } from "../../lib/version";
+import { UI_SCALES } from "../../lib/zoom";
 
-export const SECTIONS: { id: string; label: string; icon: IconName; group?: boolean }[] = [
-  { id: "general", label: tk("General"), icon: "settings" },
-  { id: "appearance", label: tk("Appearance"), icon: "sun" },
-  { id: "downloads", label: tk("Downloads"), icon: "download" },
-  { id: "connection", label: tk("Connection"), icon: "globe" },
-  { id: "lan", label: tk("LAN sharing"), icon: "link" },
-  { id: "proxy", label: tk("Proxy"), icon: "proxy" },
-  { id: "speed", label: tk("Speed & queues"), icon: "speed-limiter" },
-  { id: "capture", label: tk("File types & capture"), icon: "filter", group: true },
-  { id: "categories", label: tk("Categories"), icon: "all" },
-  { id: "browser", label: tk("Browser integration"), icon: "browser" },
-  { id: "video", label: tk("Video & streams"), icon: "video" },
-  { id: "scheduler", label: tk("Scheduler"), icon: "scheduler" },
-  { id: "sounds", label: tk("Notifications & sounds"), icon: "bell", group: true },
-  { id: "security", label: tk("Security & antivirus"), icon: "shield" },
-  { id: "advanced", label: tk("Advanced"), icon: "options" },
-  { id: "shortcuts", label: tk("Keyboard shortcuts"), icon: "list" },
-  { id: "about", label: tk("About Prism"), icon: "info" },
-];
+type Section = { id: string; label: string; icon: IconName; group?: boolean };
+export const SECTIONS: Section[] = (
+  [
+    { id: "general", label: tk("General"), icon: "settings" },
+    { id: "appearance", label: tk("Appearance"), icon: "sun" },
+    { id: "downloads", label: tk("Downloads"), icon: "download" },
+    { id: "connection", label: tk("Connection"), icon: "globe" },
+    { id: "lan", label: tk("LAN sharing"), icon: "link" },
+    { id: "proxy", label: tk("Proxy"), icon: "proxy" },
+    { id: "speed", label: tk("Speed & queues"), icon: "speed-limiter" },
+    { id: "capture", label: tk("File types & capture"), icon: "filter", group: true },
+    { id: "categories", label: tk("Categories"), icon: "all" },
+    { id: "browser", label: tk("Browser integration"), icon: "browser" },
+    { id: "video", label: tk("Video & streams"), icon: "video" },
+    { id: "scheduler", label: tk("Scheduler"), icon: "scheduler" },
+    { id: "sounds", label: tk("Notifications & sounds"), icon: "bell", group: true },
+    { id: "security", label: tk("Security & antivirus"), icon: "shield" },
+    { id: "automation", label: tk("MCP & CLI"), icon: "terminal" },
+    { id: "advanced", label: tk("Advanced"), icon: "options" },
+    { id: "shortcuts", label: tk("Keyboard shortcuts"), icon: "list" },
+    { id: "statistics", label: tk("Statistics"), icon: "stats" },
+    { id: "about", label: tk("About Prism"), icon: "info" },
+  ] as Section[]
+).filter((x) => !(x.id === "browser" && demoHost())); // the website's live demo has no browser to connect
 
 const save = (patch: DeepPartial<Settings>) => void patchSettings(patch);
+
+/** The texts search looks at: group names, and each setting's title and hint. */
+const TEXTS = ".group__t, .srow__t1, .srow__t2";
+
+/** Lower case without accents, so "Zvuky" finds "zvuky", "stazeni" finds "stažení" and "duong dan" finds "Đường dẫn". */
+const fold = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/đ/g, "d");
+
+/** Each section's texts in the current language, from a static render of its body: the index
+ *  follows whatever the sections show, and no effects run (nothing is asked from the core). */
+async function buildIndex(s: Settings): Promise<Map<string, string[]>> {
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const parser = new DOMParser();
+  const index = new Map<string, string[]>();
+  for (const { id } of SECTIONS) {
+    try {
+      const doc = parser.parseFromString(renderToStaticMarkup(<SectionBody id={id} s={s} />), "text/html");
+      index.set(id, [...doc.querySelectorAll(TEXTS)].map((n) => fold(n.textContent ?? "")));
+    } catch {
+      // Found by its name only.
+    }
+  }
+  return index;
+}
+
+/** The search index, built once a search starts (again when the settings change). */
+function useSearchIndex(on: boolean, s: Settings | null) {
+  const [index, setIndex] = useState<{ s: Settings; texts: Map<string, string[]> } | null>(null);
+  useEffect(() => {
+    if (!on || !s || index?.s === s) return;
+    let alive = true;
+    void buildIndex(s).then(
+      (texts) => alive && setIndex({ s, texts }),
+      () => undefined,
+    );
+    return () => {
+      alive = false;
+    };
+  }, [on, s, index]);
+  return index?.texts;
+}
+
+/** Marks the open section's settings that match and scrolls to the first one. */
+function useSearchHits(body: RefObject<HTMLDivElement | null>, query: string, cur: string, s: Settings | null) {
+  const scrolled = useRef("");
+  useEffect(() => {
+    const el = body.current;
+    if (!el) return;
+    let first: Element | undefined;
+    for (const n of el.querySelectorAll(".group__t, .srow")) {
+      const texts = n.matches(".srow") ? [...n.querySelectorAll(".srow__t1, .srow__t2")] : [n];
+      const hit = !!query && texts.some((x) => fold(x.textContent ?? "").includes(query));
+      n.toggleAttribute("data-hit", hit);
+      if (hit) first ??= n;
+    }
+    // Into view once per section and query (not again when a setting changes).
+    const key = `${cur}\n${query}`;
+    if (first && scrolled.current !== key) {
+      const box = el.parentElement?.getBoundingClientRect();
+      const row = first.getBoundingClientRect();
+      if (!box || row.top < box.top || row.bottom > box.bottom) first.scrollIntoView({ block: "center" });
+    }
+    scrolled.current = key;
+  }, [body, query, cur, s]);
+}
 
 export function SettingsSheet({ section }: { section?: string }) {
   const [cur, setCur] = useState(section ?? "general");
   const [q, setQ] = useState("");
   const s = useApp((st) => st.settings);
+  const query = fold(q.trim());
+  const index = useSearchIndex(!!query, s);
+  const body = useRef<HTMLDivElement>(null);
+  useSearchHits(body, query, cur, s);
   if (!s) return null;
-  const list = SECTIONS.filter((x) => !q || t(x.label).toLowerCase().includes(q.toLowerCase()));
+  const list = query ? SECTIONS.filter((x) => fold(t(x.label)).includes(query) || index?.get(x.id)?.some((text) => text.includes(query))) : SECTIONS;
   const meta = SECTIONS.find((x) => x.id === cur) ?? SECTIONS[0];
   return (
     <div className="settings">
       <aside className="snav">
         <label className="input">
           <Icon name="search" size={15} />
-          <input placeholder={t("Search settings")} aria-label={t("Search settings")} value={q} onChange={(e) => setQ(e.target.value)} />
+          <input
+            placeholder={t("Search settings")}
+            aria-label={t("Search settings")}
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && query && list.length) setCur(list[0].id);
+              // Esc clears the search first; the next one closes Settings.
+              if (e.key === "Escape" && q) {
+                e.stopPropagation();
+                setQ("");
+              }
+            }}
+          />
+          {q && (
+            <button type="button" className="search__clear" aria-label={t("Clear search")} onClick={() => setQ("")}>
+              <Icon name="close" size={13} />
+            </button>
+          )}
         </label>
         <nav aria-label={t("Settings sections")}>
+          {!list.length && !fold(t("Join Discord")).includes(query) && <p className="snav__none">{t("No matches for “{search}”", { search: q.trim() })}</p>}
           {list.map((x) => (
             <div key={x.id}>
-              {x.group && !q && <div className="grp" />}
+              {x.group && !query && <div className="grp" />}
               <button type="button" className="side-item" aria-current={x.id === cur ? "true" : undefined} onClick={() => setCur(x.id)}>
                 <Icon name={x.icon} size={16} />
                 <span className="side-item__label">{t(x.label)}</span>
@@ -65,14 +167,30 @@ export function SettingsSheet({ section }: { section?: string }) {
             </div>
           ))}
         </nav>
+        {(!query || fold(t("Join Discord")).includes(query)) && (
+          <button type="button" className="side-item snav__discord" data-tip={t("Opens the invitation to the Prism server")} onClick={() => void attempt(openUrl(DISCORD_URL))}>
+            <DiscordLogo />
+            <span className="side-item__label">{t("Join Discord")}</span>
+            <Icon name="external" size={13} className="snav__out" />
+          </button>
+        )}
       </aside>
       <section className="scontent" aria-label={t(meta.label)}>
-        <div className="sbody" key={cur}>
+        <div className="sbody" key={cur} ref={body}>
           <h1>{t(meta.label)}</h1>
           <SectionBody id={cur} s={s} />
         </div>
       </section>
     </div>
+  );
+}
+
+/** Discord's own mark (its brand colour comes from CSS). */
+function DiscordLogo() {
+  return (
+    <svg className="snav__logo" width={16} height={16} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z" />
+    </svg>
   );
 }
 
@@ -85,9 +203,104 @@ function Group({ title, children }: { title?: string; children: ReactNode }) {
   );
 }
 
-const Toggle = ({ title, hint, value, onChange }: { title: string; hint?: string; value: boolean; onChange: (v: boolean) => void }) => (
+/**
+ * A sound to play: Prism's (the built-in ones, or just "Prism's sound"), the user's own file
+ * (shown by its name), or "Choose a file…" (#67). Picking one plays it; `onPick` gets the new
+ * value and, for a newly chosen file, its path.
+ */
+function SoundSelect({ label, kind, file, value, builtIn, onPick }: { label: string; kind: string; file: string; value: string; builtIn?: { value: string; label: string }[]; onPick: (v: string, file?: string) => void }) {
+  const fileName = file.split(/[\\/]/).pop();
+  const options = [
+    ...(builtIn ?? [{ value: "default", label: t("Prism's sound") }]),
+    ...(file ? [{ value: "custom", label: fileName ?? file }] : []),
+    { value: "choose", label: t("Choose a file…") },
+  ];
+  // The setting arrives a moment after saving; play what was picked meanwhile.
+  const preview = (v: string) => setTimeout(() => playSound(kind, kind === "complete" ? v : undefined), 150);
+  return (
+    <Select
+      label={label}
+      value={value}
+      onChange={(v) => {
+        if (v !== "choose") {
+          onPick(v);
+          preview(v);
+          return;
+        }
+        void pickFile([{ name: t("Audio files"), extensions: SOUND_FILE_EXTENSIONS }]).then((p) => {
+          if (!p) return;
+          onPick("custom", p);
+          preview("custom");
+        });
+      }}
+      options={options}
+    />
+  );
+}
+
+/**
+ * A short list edited as chips: type and press Enter (or a comma) to add, × to remove.
+ * `clean` turns what was typed into the kept value; `refuse` says why a value can't be added.
+ * `secret` shows the values as dots until the eye is pressed (archive passwords).
+ */
+function ChipList({ values, onChange, label, placeholder, clean = (v) => v.trim(), refuse, secret }: { values: string[]; onChange: (v: string[]) => void; label: string; placeholder?: string; clean?: (v: string) => string; refuse?: (v: string) => string | null; secret?: boolean }) {
+  const [draft, setDraft] = useState("");
+  const [note, setNote] = useState<string | null>(null);
+  const [shown, setShown] = useState(false);
+  const add = () => {
+    const parts = secret ? [draft] : draft.split(/[,;\s]+/);
+    const next = [...values];
+    let why: string | null = null;
+    for (const part of parts.map(clean).filter(Boolean)) {
+      const no = refuse?.(part) ?? null;
+      if (no) why = no;
+      else if (!next.includes(part)) next.push(part);
+    }
+    setNote(why);
+    setDraft("");
+    if (next.length !== values.length) onChange(next);
+  };
+  return (
+    <div className="chiplist">
+      <div className="chips">
+        {values.map((v, i) => (
+          <span key={`${i}-${v}`} className="chip chip--edit">
+            <span className={secret && !shown ? "chip__secret" : "t-mono"}>{secret && !shown ? "••••••" : v}</span>
+            <button type="button" className="chip__x" aria-label={t("Remove {name}", { name: secret ? t("password {number}", { number: i + 1 }) : v })} onClick={() => onChange(values.filter((_, j) => j !== i))}>
+              <Icon name="close" size={11} strokeWidth={2.2} />
+            </button>
+          </span>
+        ))}
+        <input
+          className="chiplist__input"
+          type={secret ? "password" : "text"}
+          value={draft}
+          aria-label={label}
+          placeholder={placeholder}
+          spellCheck={false}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || (!secret && e.key === ",")) {
+              e.preventDefault();
+              add();
+            } else if (e.key === "Backspace" && !draft && values.length) onChange(values.slice(0, -1));
+          }}
+          onBlur={() => draft.trim() && add()}
+        />
+        {secret && values.length > 0 && (
+          <button type="button" className="btn btn--icon btn--sm" aria-label={shown ? t("Hide passwords") : t("Show passwords")} data-tip={shown ? t("Hide passwords") : t("Show passwords")} onClick={() => setShown(!shown)}>
+            <Icon name="eye" size={14} />
+          </button>
+        )}
+      </div>
+      {note && <div className="chiplist__note">{note}</div>}
+    </div>
+  );
+}
+
+const Toggle = ({ title, hint, value, onChange, disabled }: { title: string; hint?: string; value: boolean; onChange: (v: boolean) => void; disabled?: boolean }) => (
   <Row title={title} hint={hint}>
-    <Switch checked={value} label={title} onChange={onChange} />
+    <Switch checked={value} label={title} onChange={onChange} disabled={disabled} />
   </Row>
 );
 
@@ -257,10 +470,25 @@ function Bonding({ s }: { s: Settings }) {
 
 function SectionBody({ id, s }: { id: string; s: Settings }) {
   switch (id) {
-    case "general":
+    case "general": {
+      // macOS calls the notification area the menu bar, and the texts say so everywhere else.
+      const mac = document.documentElement.dataset.os === "mac";
+      const noTray = s.general.hideTrayIcon;
       return (
         <>
           <p className="lead">{t("How Prism starts and behaves in the background.")}</p>
+          <div className="guide-card">
+            <span className="guide-card__icon" aria-hidden>
+              <Icon name="star" size={18} />
+            </span>
+            <div className="guide-card__txt">
+              <b>{t("Setup guide")}</b>
+              <span>{t("Go through the main settings step by step: language, look, layout and downloads. Nothing changes until you save.")}</span>
+            </div>
+            <button type="button" className="btn btn--primary" onClick={() => useUi.getState().openSheet({ kind: "guide" })}>
+              {t("Start the guide")}
+            </button>
+          </div>
           <Group title={t("Language")}>
             <Row title={t("Language")} hint={t("Prism follows your system's language unless you pick one here")}>
               <Select
@@ -271,11 +499,24 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
                 width={200}
               />
             </Row>
+            {getLanguage() === "fa" && (
+              <Row title={t("Calendar")} hint={t("Calendar used for dates and date pickers")}>
+                <Segmented<Calendar>
+                  label={t("Calendar")}
+                  value={s.general.calendar ?? "jalali"}
+                  onChange={(v) => save({ general: { calendar: v } })}
+                  options={[
+                    { value: "jalali", label: t("Solar Hijri") },
+                    { value: "gregorian", label: t("Gregorian") },
+                  ]}
+                />
+              </Row>
+            )}
           </Group>
           <Group title={t("Startup")}>
             <Toggle
               title={t("Launch at startup")}
-              hint={t("Start with Windows, minimized to the tray")}
+              hint={mac ? t("Opens at login and waits in the menu bar") : t("Start with Windows, minimized to the tray")}
               value={s.general.launchAtStartup}
               onChange={async (v) => {
                 await attempt(api.setAutostart(v), t("Could not change autostart"));
@@ -283,15 +524,66 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
               }}
             />
             <Toggle title={t("Start minimized")} value={s.general.startMinimized} onChange={(v) => save({ general: { startMinimized: v } })} />
-            <Toggle title={t("Close button hides to the tray")} hint={t("Downloads keep running; quit from the tray menu")} value={s.general.closeToTray} onChange={(v) => save({ general: { closeToTray: v } })} />
-            {document.documentElement.dataset.os === "mac" && (
+            <Toggle
+              title={t("Continue downloads when Prism starts")}
+              hint={t("What was downloading or waiting in a queue when Prism closed starts again")}
+              value={s.downloads.continueOnStart ?? false}
+              onChange={(v) => save({ downloads: { continueOnStart: v } })}
+            />
+            <Row title={t("Open on")}>
+              <Segmented
+                size="sm"
+                label={t("Open on")}
+                value={s.appearance.startView === "unfinished" ? "unfinished" : "all"}
+                onChange={(v) => save({ appearance: { startView: v } })}
+                options={[
+                  { value: "all", label: t("All downloads") },
+                  { value: "unfinished", label: t("Unfinished") },
+                ]}
+              />
+            </Row>
+            <Toggle
+              title={mac ? t("Close button keeps Prism in the menu bar") : t("Close button hides to the tray")}
+              hint={noTray ? t("Downloads keep running; quit with the power button in the toolbar") : mac ? t("Downloads keep running; quit from the menu bar icon") : t("Downloads keep running; quit from the tray menu")}
+              value={s.general.closeToTray}
+              onChange={(v) => save({ general: { closeToTray: v } })}
+            />
+            <Toggle
+              title={mac ? t("Hide the menu bar icon") : t("Hide the tray icon")}
+              hint={mac ? t("No menu bar icon; start Prism again to open its window.") : t("No tray icon; start Prism again to open its window.")}
+              value={s.general.hideTrayIcon}
+              onChange={(v) => save({ general: { hideTrayIcon: v } })}
+            />
+            {mac && (
               <Toggle title={t("Hide the Dock icon")} hint={t("While Prism waits in the menu bar. The icon is back while its window is open")} value={s.general.hideDockIcon} onChange={(v) => save({ general: { hideDockIcon: v } })} />
             )}
           </Group>
+          <Group title={t("Updates")}>
+            <Toggle title={t("Check for updates automatically")} hint={t("Prism asks before installing; it restarts by itself and your downloads continue")} value={s.general.checkUpdates} onChange={(v) => save({ general: { checkUpdates: v } })} />
+            <Toggle
+              title={t("Show announcements")}
+              hint={t("Now and then, news from Prism's authors, like a new community or a survey. Prism downloads one small file from GitHub for them and sends nothing about you.")}
+              value={s.announcements?.enabled ?? true}
+              onChange={async (v) => {
+                await patchSettings({ announcements: { enabled: v } });
+                if (v) void api.announcementsCheck().catch(() => undefined);
+              }}
+            />
+          </Group>
           <Group title={t("Windows")}>
             <Toggle title={t("Show the Download File dialog")} hint={t("Off = new downloads start immediately with default settings")} value={s.general.showCaptureDialog} onChange={(v) => save({ general: { showCaptureDialog: v } })} />
+            {s.general.showCaptureDialog && (
+              <Toggle title={t("Skip it for files with a category")} hint={t("Videos, music, documents… start right away in their category's folder; other files still ask")} value={s.general.skipDialogForCategorized} onChange={(v) => save({ general: { skipDialogForCategorized: v } })} />
+            )}
+            <SecondaryDownloadSetting preference={s.downloads.secondaryAction} />
             <Toggle title={t("Open a progress window for new downloads")} value={s.general.showProgressWindow} onChange={(v) => save({ general: { showProgressWindow: v } })} />
+            {s.general.showProgressWindow && (
+              <Toggle title={t("Only while the main window is closed")} hint={t("With the list on screen, downloads show there")} value={s.general.progressWindowInBackgroundOnly} onChange={(v) => save({ general: { progressWindowInBackgroundOnly: v } })} />
+            )}
             <Toggle title={t("Show the completion dialog")} value={s.general.showCompletionDialog} onChange={(v) => save({ general: { showCompletionDialog: v } })} />
+            {s.general.showCompletionDialog && (
+              <Toggle title={t("Only while the main window is closed")} hint={t("With the list on screen, downloads show there")} value={s.general.completionWindowInBackgroundOnly} onChange={(v) => save({ general: { completionWindowInBackgroundOnly: v } })} />
+            )}
           </Group>
           <Group title={t("Deleting")}>
             <Toggle title={t("Confirm before deleting")} value={s.general.confirmDelete} onChange={(v) => save({ general: { confirmDelete: v } })} />
@@ -306,7 +598,23 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
                 if (v) void api.removeDeletedFiles().catch(() => {});
               }}
             />
-            <Toggle title={t("Check for updates automatically")} hint={t("Prism asks before installing; it restarts by itself and your downloads continue")} value={s.general.checkUpdates} onChange={(v) => save({ general: { checkUpdates: v } })} />
+            <Row title={t("Remove finished downloads from the list")} hint={t("Their files stay, and so do downloads kept with Keep in list")}>
+              <Select
+                label={t("Remove finished downloads from the list")}
+                value={String(s.general.removeFinishedAfterDays ?? 0)}
+                onChange={async (v) => {
+                  await patchSettings({ general: { removeFinishedAfterDays: Number(v) } });
+                  void api.removeOldFinished().catch(() => {});
+                }}
+                options={[
+                  { value: "0", label: t("Never") },
+                  { value: "1", label: t("After a day") },
+                  { value: "7", label: t("After a week") },
+                  { value: "30", label: t("After a month") },
+                ]}
+                width={170}
+              />
+            </Row>
           </Group>
           <Group title={t("Clipboard")}>
             <Toggle title={t("Watch the clipboard for links")} value={s.clipboard.monitor} onChange={(v) => save({ clipboard: { monitor: v } })} />
@@ -314,6 +622,7 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
           </Group>
         </>
       );
+    }
     case "appearance":
       return <Appearance s={s} />;
     case "downloads":
@@ -351,14 +660,39 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
             <Row title={t("Retries before failing")} hint={t("Exponential back-off up to 30 s between attempts")}>
               <NumberField value={s.downloads.maxRetries} min={0} max={999} label={t("Retries")} onCommit={(v) => save({ downloads: { maxRetries: v } })} width={90} />
             </Row>
+            <Row title={t("Downloads at once")} hint={t("0 = no limit. The others wait and start as downloads finish, queues included")}>
+              <NumberField value={s.downloads.maxSimultaneous} min={0} max={50} label={t("Downloads at once")} onCommit={(v) => save({ downloads: { maxSimultaneous: v } })} width={90} />
+            </Row>
             <Toggle title={t("Start downloads automatically")} value={s.downloads.autoStart} onChange={(v) => save({ downloads: { autoStart: v } })} />
             <Toggle title={t("Verify checksums when known")} value={s.downloads.verifyChecksums} onChange={(v) => save({ downloads: { verifyChecksums: v } })} />
+            <Toggle title={t("Use server timestamp")} hint={t("Set downloaded file dates from the server when available")} value={s.downloads.useServerTimestamp} onChange={(v) => save({ downloads: { useServerTimestamp: v } })} />
+          </Group>
+          <Group title={t("When a download finishes")}>
+            <Toggle title={t("Open finished files")} hint={t("Opens files of these types with their app. The download windows can change it for one download.")} value={s.downloads.openWhenFinished ?? false} onChange={(v) => save({ downloads: { openWhenFinished: v } })} />
+            <Row title={t("File types to open")} hint={t("Programs and scripts never open by themselves.")} align="start">
+              <ChipList
+                values={s.downloads.openTypes ?? []}
+                onChange={(v) => save({ downloads: { openTypes: v } })}
+                label={t("File types to open")}
+                placeholder={t("Add a type, e.g. pdf")}
+                clean={normalizeType}
+                refuse={(v) => (neverOpens(v) ? t("Prism never opens .{type} files by themselves: they could run a program.", { type: v }) : null)}
+              />
+            </Row>
+          </Group>
+          <Group title={t("Archives")}>
+            <Toggle title={t("Extract archives when they finish")} hint={t("ZIP, 7z, RAR and tar files go into a new folder named after the archive, next to it.")} value={s.archives?.autoExtract ?? false} onChange={(v) => save({ archives: { autoExtract: v } })} />
+            <Toggle title={t("Delete the archive after extracting")} hint={t("Only when every file came out. The archive is deleted permanently.")} value={s.archives?.deleteAfter ?? false} onChange={(v) => save({ archives: { deleteAfter: v } })} />
+            <Row title={t("Archive passwords")} hint={t("Tried in this order for encrypted archives.")} align="start">
+              <ChipList values={s.archives?.passwords ?? []} onChange={(v) => save({ archives: { passwords: v } })} label={t("Archive passwords")} placeholder={t("Add a password")} clean={(v) => v} secret />
+            </Row>
           </Group>
           <BrowserDownloads s={s} />
         </>
       );
     case "connection":
       return (
+        <>
         <Group>
           <Row title={t("HTTP version")} hint={t("HTTP/1.1 opens one TCP connection per segment — fastest for bulk transfers")}>
             <Select
@@ -387,6 +721,12 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
           </Row>
           <Bonding s={s} />
         </Group>
+        <Group title={t("Torrents")}>
+          <Row title={t("Extra trackers")} hint={t("Added to every torrent next to its own; private torrents keep only theirs")} align="start">
+            <ListField value={s.connection.torrentTrackers ?? []} onCommit={(v) => save({ connection: { torrentTrackers: v } })} label={t("Extra trackers")} placeholder="udp://tracker.example.org:1337/announce" rows={3} />
+          </Row>
+        </Group>
+        </>
       );
     case "lan":
       return <LanSharing />;
@@ -421,6 +761,9 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
               <Row title={t("Bypass for")} hint={t("Hosts that connect directly")} align="start">
                 <ListField value={s.proxy.bypass} onCommit={(v) => save({ proxy: { bypass: v } })} label={t("Proxy bypass")} placeholder="localhost, *.lan" rows={2} />
               </Row>
+              {s.proxy.mode === "socks5" && (
+                <Toggle title={t("Use it for torrents too")} hint={t("Connections to peers go through it. Takes effect after a restart.")} value={s.proxy.torrents} onChange={(v) => save({ proxy: { torrents: v } })} />
+              )}
             </>
           )}
         </Group>
@@ -446,6 +789,7 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
                 ]}
               />
             </Row>
+            <Toggle title={t("Capture only with the key")} hint={t("Downloads stay in the browser unless you hold the key while clicking. Needs a key other than None.")} value={s.capture.holdToCapture} onChange={(v) => save({ capture: { holdToCapture: v } })} />
             <Row title={t("Ignore files smaller than")}>
               <NumberField value={s.capture.minSizeKb} min={0} max={10_000_000} suffix="KB" label={t("Minimum size")} onCommit={(v) => save({ capture: { minSizeKb: v } })} width={120} />
             </Row>
@@ -460,6 +804,23 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
             <Row title={t("Never capture from")} hint={t("Wildcards allowed")} align="start">
               <ListField value={s.capture.excludedSites} onCommit={(v) => save({ capture: { excludedSites: v } })} label={t("Excluded sites")} rows={2} placeholder="*.example.com" />
             </Row>
+            <Row title={t("Browser sign-in")} hint={t("The cookies and sign-in headers the browser sends with a download, for files that need you signed in")}>
+              <Select
+                label={t("Browser sign-in")}
+                value={s.capture.browserSession ?? "all"}
+                onChange={(v) => save({ capture: { browserSession: v as "all" | "sites" | "off" } })}
+                options={[
+                  { value: "all", label: t("From every site") },
+                  { value: "sites", label: t("Only from the sites below") },
+                  { value: "off", label: t("From no site") },
+                ]}
+              />
+            </Row>
+            {s.capture.browserSession === "sites" && (
+              <Row title={t("Sites that may sign in")} hint={t("The page or the file's address; wildcards allowed")} align="start">
+                <ListField value={s.capture.sessionSites ?? []} onCommit={(v) => save({ capture: { sessionSites: v } })} label={t("Sites that may sign in")} rows={2} placeholder="*.example.com" />
+              </Row>
+            )}
           </Group>
           <Group title={t("Video button")}>
             <Toggle title={t("Show “Download video” on web pages")} value={s.capture.videoButton} onChange={(v) => save({ capture: { videoButton: v } })} />
@@ -486,19 +847,24 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
           <Group title={t("Sounds")}>
             <Toggle title={t("Play sounds")} value={s.sounds.enabled} onChange={(v) => save({ sounds: { enabled: v } })} />
             <Toggle title={t("Download complete")} value={s.sounds.onComplete} onChange={(v) => save({ sounds: { onComplete: v } })} />
-            <Row title={t("Download complete sound")} hint={t("Plays when you pick one")}>
-              <Select
+            <Row title={t("Download complete sound")} hint={t("Plays when you pick one. A file of your own plays up to 5 seconds")}>
+              <SoundSelect
                 label={t("Download complete sound")}
-                value={COMPLETE_SOUNDS.some((c) => c.id === s.sounds.completeSound) ? s.sounds.completeSound : "classic"}
-                onChange={(v) => {
-                  save({ sounds: { completeSound: v } });
-                  playSound("complete", v);
-                }}
-                options={COMPLETE_SOUNDS.map((c) => ({ value: c.id, label: t(c.name) }))}
+                kind="complete"
+                file={s.sounds.customComplete}
+                value={s.sounds.completeSound === "custom" && s.sounds.customComplete ? "custom" : COMPLETE_SOUNDS.some((c) => c.id === s.sounds.completeSound) ? s.sounds.completeSound : "classic"}
+                builtIn={COMPLETE_SOUNDS.map((c) => ({ value: c.id, label: t(c.name) }))}
+                onPick={(v, file) => save({ sounds: { completeSound: v, ...(file !== undefined ? { customComplete: file } : {}) } })}
               />
             </Row>
             <Toggle title={t("Download failed")} value={s.sounds.onFailed} onChange={(v) => save({ sounds: { onFailed: v } })} />
+            <Row title={t("Download failed sound")}>
+              <SoundSelect label={t("Download failed sound")} kind="failed" file={s.sounds.customFailed} value={s.sounds.customFailed ? "custom" : "default"} onPick={(v, file) => save({ sounds: { customFailed: v === "custom" ? (file ?? s.sounds.customFailed) : "" } })} />
+            </Row>
             <Toggle title={t("Queue finished")} value={s.sounds.onQueueDone} onChange={(v) => save({ sounds: { onQueueDone: v } })} />
+            <Row title={t("Queue finished sound")}>
+              <SoundSelect label={t("Queue finished sound")} kind="queue" file={s.sounds.customQueue} value={s.sounds.customQueue ? "custom" : "default"} onPick={(v, file) => save({ sounds: { customQueue: v === "custom" ? (file ?? s.sounds.customQueue) : "" } })} />
+            </Row>
             <Row title={t("Volume")}>
               <div className="inline">
                 <Slider value={s.sounds.volume} label={t("Volume")} onChange={(v) => save({ sounds: { volume: v } })} />
@@ -513,6 +879,9 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
     case "security":
       return (
         <Group title={t("Scan finished downloads")}>
+          {IS_WINDOWS && (
+            <Toggle title={t("Mark files as downloaded from the internet")} hint={t("Windows SmartScreen and Office then check them before they open")} value={s.downloads.markOfTheWeb} onChange={(v) => save({ downloads: { markOfTheWeb: v } })} />
+          )}
           <Toggle title={t("Scan with an antivirus")} value={s.antivirus.enabled} onChange={(v) => save({ antivirus: { enabled: v } })} />
           <Row title={t("Scanner")}>
             <Select
@@ -548,10 +917,14 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
           </Row>
         </Group>
       );
+    case "automation":
+      return <Automation s={s} />;
     case "advanced":
       return <Advanced s={s} />;
     case "shortcuts":
       return <Shortcuts />;
+    case "statistics":
+      return <StatisticsSection />;
     case "about":
       return <About />;
     default:
@@ -559,9 +932,37 @@ function SectionBody({ id, s }: { id: string; s: Settings }) {
   }
 }
 
+function SecondaryDownloadSetting({ preference }: { preference?: Settings["downloads"]["secondaryAction"] }) {
+  const queues = useApp((state) => state.queues);
+  const title = t("Second button in download windows");
+  const options = [
+    { value: "later", label: t("Download later") },
+    { value: "queuePicker", label: t("Add to queue") },
+    ...queues.map((q) => ({ value: `queue:${q.id}`, label: t("Add to {queue}", { queue: displayName(q.name) }) })),
+  ];
+  const selected = preference?.type === "queue" ? `queue:${preference.queueId}` : preference?.type ?? "later";
+  const fallback = queues.length ? "queuePicker" : "later";
+  return (
+    <Row title={title}>
+      <Select
+        label={title}
+        options={options}
+        value={options.some((option) => option.value === selected) ? selected : fallback}
+        onChange={(value) => {
+          const secondaryAction: Settings["downloads"]["secondaryAction"] = value === "later" || value === "queuePicker"
+            ? { type: value }
+            : { type: "queue", queueId: value.slice("queue:".length) };
+          save({ downloads: { secondaryAction } });
+        }}
+        width={200}
+      />
+    </Row>
+  );
+}
+
 // ---- sections with more logic -------------------------------------------------------
 
-const ACCENTS = [
+export const ACCENTS = [
   ["prism", "Prism", "#6461f2", "#5653ea"],
   ["cyan", tk("Cyan"), "#36c5e6", "#0b7fa0"],
   ["emerald", tk("Emerald"), "#2fc489", "#087f53"],
@@ -570,8 +971,153 @@ const ACCENTS = [
   ["graphite", tk("Graphite"), "#e6e8ee", "#1f2229"],
 ] as const;
 
+/** "Custom", always the last swatch: it opens a small colour picker beside it. */
+function CustomAccent({
+  value,
+  on,
+  light,
+  onPick,
+  onChange,
+  isSaved,
+  onSave,
+}: {
+  value: string;
+  on: boolean;
+  light: boolean;
+  onPick: () => void;
+  onChange: (hex: string) => void;
+  isSaved: (hex: string) => boolean;
+  onSave: (hex: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const anchor = useRef<HTMLSpanElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  // Kept inside the settings page: centred under the swatch, moved in from an edge.
+  useLayoutEffect(() => {
+    const a = anchor.current;
+    const p = pop.current;
+    const box = a?.closest(".accents");
+    if (!open || !a || !p || !box) return;
+    const ar = a.getBoundingClientRect();
+    const br = box.getBoundingClientRect();
+    const x = Math.min(Math.max(ar.left + ar.width / 2 - p.offsetWidth / 2, br.left + 8), br.right - 8 - p.offsetWidth);
+    p.style.left = `${x - ar.left}px`;
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => {
+      if (!anchor.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", away, true);
+    document.addEventListener("keydown", esc, true);
+    return () => {
+      document.removeEventListener("pointerdown", away, true);
+      document.removeEventListener("keydown", esc, true);
+    };
+  }, [open]);
+  return (
+    <span className="sw-anchor" ref={anchor}>
+      <button
+        type="button"
+        className={`sw sw--custom${on ? " on" : ""}`}
+        aria-pressed={on}
+        aria-expanded={open}
+        style={{ ["--c" as string]: value }}
+        onClick={() => {
+          onPick();
+          setOpen((o) => !o);
+        }}
+      >
+        <b>
+          <i style={on ? { background: value, color: inkOn(value) } : undefined}>{on && <Icon name="check" size={14} strokeWidth={2.75} />}</i>
+        </b>
+        {t("Custom")}
+      </button>
+      {open && (
+        <div className="cpick-pop" ref={pop}>
+          <ColorPicker
+            value={value}
+            onPreview={(hex) => setCustomAccent(document.documentElement, hex, light ? "light" : "dark")}
+            onChange={onChange}
+            isSaved={isSaved}
+            onSave={onSave}
+          />
+        </div>
+      )}
+    </span>
+  );
+}
+
+/** The first browser extension that draws the small button on videos. */
+const COMPACT_BUTTON_FROM = "1.2.14";
+
+/**
+ * The button the browser extension puts on videos (#215): the "Download" pill or a small round
+ * Prism icon. An older extension doesn't know the small one, so it waits for the extension's
+ * next update.
+ */
+function VideoButtonLook({ s }: { s: Settings }) {
+  const { status } = useExtensionStatus(5000);
+  const version = status?.extensionVersion ?? "";
+  const ready = !!version && !versionNewer(COMPACT_BUTTON_FROM, version);
+  const style = s.capture.videoButtonStyle === "compact" ? "compact" : "full";
+  const cards = [
+    ["full", t("Download button")],
+    ["compact", t("Small Prism icon")],
+  ] as const;
+  return (
+    <Group title={t("Button on videos")}>
+      <div className="themes">
+        {cards.map(([v, label]) => (
+          <button
+            key={v}
+            type="button"
+            className={`tcard${style === v ? " on" : ""}`}
+            aria-pressed={style === v}
+            disabled={!ready && v !== style}
+            onClick={() => save({ capture: { videoButtonStyle: v } })}
+          >
+            <span className="tprev vprev" aria-hidden="true">
+              {v === "full" ? (
+                <span className="vprev__btn vprev__pill">
+                  <LogoMark size={13} /> {t("Download")} <Icon name="chevron-down" size={11} />
+                </span>
+              ) : (
+                <span className="vprev__btn vprev__round">
+                  <LogoMark size={15} />
+                </span>
+              )}
+            </span>
+            {label}
+          </button>
+        ))}
+      </div>
+      {!ready && (
+        <p className="vprev__soon">
+          <Icon name="info" size={14} />
+          {t("Update the browser extension to use the small icon.")}
+        </p>
+      )}
+    </Group>
+  );
+}
+
 function Appearance({ s }: { s: Settings }) {
   const light = document.documentElement.dataset.theme === "light";
+  // The custom accent starts from the preset in use, so picking "Custom" changes nothing yet.
+  const preset = ACCENTS.find(([id]) => id === (s.appearance.accent || "prism")) ?? ACCENTS[0];
+  const custom = parseHex(s.appearance.customAccent) ?? (light ? preset[3] : preset[2]);
+  const customOn = s.appearance.accent === "custom";
+  const saved = s.appearance.savedColors ?? [];
+  // Lightweight mode overrides glass, material and motion: their switches show it, and keep
+  // their own values for when it's off again.
+  const lightweight = !!s.appearance.lightweight;
   const themes = [
     ["light", t("Light"), "pv-light"],
     ["dark", t("Dark"), "pv-dark"],
@@ -580,6 +1126,10 @@ function Appearance({ s }: { s: Settings }) {
   return (
     <>
       <p className="lead">{t("Changes apply instantly. Prism follows your system theme unless you pick one.")}</p>
+      {/* #396: for older graphics cards and slow PCs, one switch near the top rather than four further down. */}
+      <Group>
+        <Toggle title={t("Lightweight mode")} hint={t("For older graphics cards and slow PCs: no glass, shadows or animations")} value={lightweight} onChange={(v) => save({ appearance: { lightweight: v } })} />
+      </Group>
       <Group title={t("Theme")}>
         <div className="themes">
           {themes.map(([v, label, cls]) => (
@@ -607,24 +1157,53 @@ function Appearance({ s }: { s: Settings }) {
           {ACCENTS.map(([id, label, dark, lightC]) => {
             const on = (s.appearance.accent || "prism") === id;
             return (
-              <button key={id} type="button" className={`sw${on ? " on" : ""}`} aria-pressed={on} style={{ ["--c" as string]: light ? lightC : dark }} onClick={() => save({ appearance: { accent: id } })}>
+              <button key={id} type="button" className={`sw${on ? " on" : ""}`} data-accent-id={id} aria-pressed={on} style={{ ["--c" as string]: light ? lightC : dark }} onClick={() => save({ appearance: { accent: id } })}>
                 <b>{on && <Icon name="check" size={16} strokeWidth={2.5} />}</b>
                 {t(label)}
               </button>
             );
           })}
+          {saved.map((c) => {
+            const on = customOn && custom === c;
+            return (
+              <span key={c} className="sw-saved">
+                <button type="button" className={`sw${on ? " on" : ""}`} aria-pressed={on} style={{ ["--c" as string]: c }} title={c.toUpperCase()} onClick={() => save({ appearance: { accent: "custom", customAccent: c } })}>
+                  <b style={{ color: inkOn(c) }}>{on && <Icon name="check" size={16} strokeWidth={2.5} />}</b>
+                  <span className="sw__code">{c.slice(1).toUpperCase()}</span>
+                </button>
+                <button type="button" className="sw-saved__remove" title={t("Remove colour")} aria-label={t("Remove colour")} onClick={() => save({ appearance: { savedColors: saved.filter((x) => x !== c) } })}>
+                  <Icon name="close" size={9} strokeWidth={3} />
+                </button>
+              </span>
+            );
+          })}
+          <CustomAccent
+            value={custom}
+            on={customOn && !saved.includes(custom)}
+            light={light}
+            onPick={() => {
+              if (!customOn) save({ appearance: { accent: "custom", customAccent: custom } });
+            }}
+            onChange={(hex) => save({ appearance: { accent: "custom", customAccent: hex } })}
+            isSaved={(hex) => saved.includes(hex)}
+            onSave={(hex) => save({ appearance: { savedColors: [...saved.filter((c) => c !== hex), hex].slice(-8) } })}
+          />
           <p className="accents__note">{t("Accent tints selection, focus rings, progress and the window’s ambient light. Status colours never change.")}</p>
         </div>
       </Group>
+      <VideoButtonLook s={s} />
       <div className="twocol">
         <Group title={t("Materials & motion")}>
-          <Toggle title={t("Liquid glass")} hint={t("Frosted, translucent sidebar & toolbars")} value={!s.appearance.reduceTransparency} onChange={(v) => save({ appearance: { reduceTransparency: !v } })} />
-          <Toggle title={t("Window material")} hint={t("Mica / vibrancy behind the window (restart window)")} value={s.appearance.windowMaterial} onChange={(v) => save({ appearance: { windowMaterial: v } })} />
+          <Toggle title={t("Liquid glass")} hint={t("Frosted, translucent sidebar & toolbars")} value={!s.appearance.reduceTransparency && !lightweight} disabled={lightweight} onChange={(v) => save({ appearance: { reduceTransparency: !v } })} />
+          <Toggle title={t("Window material")} hint={IS_MAC ? t("Vibrancy behind the window (restart window)") : t("Mica / vibrancy behind the window (restart window)")} value={s.appearance.windowMaterial && !lightweight} disabled={lightweight} onChange={(v) => save({ appearance: { windowMaterial: v } })} />
+          {/* Linux (#236): GTK gives a window its title bar when it's created, so the main window opens again with it. */}
+          <Toggle title={t("System title bar")} hint={IS_LINUX ? t("The system's own title bar and window frame instead of Prism's. The main window reopens to apply it.") : t("The system's own title bar and window frame instead of Prism's")} value={!!s.appearance.systemTitleBar} onChange={(v) => save({ appearance: { systemTitleBar: v } })} />
           <Row title={t("Motion")}>
             <Segmented
               size="sm"
               label={t("Motion")}
-              value={s.appearance.motion}
+              disabled={lightweight}
+              value={lightweight ? "reduced" : s.appearance.motion}
               onChange={(v) => save({ appearance: { motion: v } })}
               options={[
                 { value: "system", label: t("System") },
@@ -635,7 +1214,17 @@ function Appearance({ s }: { s: Settings }) {
           </Row>
         </Group>
         <Group title={t("Layout")}>
+          <Row title={t("Interface size")} hint={t("Zooms all of Prism's windows, apart from the system's display scaling")}>
+            <Select
+              label={t("Interface size")}
+              value={s.appearance.uiScale ?? 100}
+              onChange={(v) => save({ appearance: { uiScale: v } })}
+              options={UI_SCALES.map((n) => ({ value: n as number, label: new Intl.NumberFormat(getLocale(), { style: "percent" }).format(n / 100) }))}
+              width={110}
+            />
+          </Row>
           <Toggle title={t("Compact view")} hint={t("Just the download list, without the sidebar, details pane and tips")} value={s.appearance.compactView} onChange={(v) => save({ appearance: { compactView: v } })} />
+          <Toggle title={t("Show categories")} hint={t("In the sidebar, the download windows and the list. To save everything into one folder, also turn off Sort into category folders in Downloads.")} value={s.appearance.showCategories} onChange={(v) => save({ appearance: { showCategories: v } })} />
           <Row title={t("Row density")} hint={t("Compact fits ~45% more rows")}>
             <Segmented
               size="sm"
@@ -653,6 +1242,49 @@ function Appearance({ s }: { s: Settings }) {
           </Row>
         </Group>
       </div>
+      <Group title={t("Toolbar buttons")}>
+        {/* Each with its toolbar icon, to tell which button it is (#224). */}
+        {TOOLBAR_TOOLS.map(([id, label, icon]) => {
+          const hidden = s.appearance.hiddenTools ?? [];
+          return (
+            <Row
+              key={id}
+              title={
+                <span className="inline">
+                  <Icon name={icon} size={16} /> {t(label)}
+                </span>
+              }
+            >
+              <Switch
+                checked={!hidden.includes(id)}
+                label={t(label)}
+                onChange={(v) => save({ appearance: { hiddenTools: v ? hidden.filter((x) => x !== id) : [...hidden, id] } })}
+              />
+            </Row>
+          );
+        })}
+      </Group>
+      <Group title={t("Sidebar sections")}>
+        {SIDEBAR_SECTIONS.map(([id, label, icon]) => {
+          const hidden = s.appearance.hiddenSidebar ?? [];
+          return (
+            <Row
+              key={id}
+              title={
+                <span className="inline">
+                  <Icon name={icon} size={16} /> {t(label)}
+                </span>
+              }
+            >
+              <Switch
+                checked={!hidden.includes(id)}
+                label={t(label)}
+                onChange={(v) => save({ appearance: { hiddenSidebar: v ? hidden.filter((x) => x !== id) : [...hidden, id] } })}
+              />
+            </Row>
+          );
+        })}
+      </Group>
     </>
   );
 }
@@ -662,9 +1294,26 @@ function SpeedQueues({ s }: { s: Settings }) {
   return (
     <>
       <Group title={t("Global speed limiter")}>
-        <Toggle title={t("Limit total download speed")} hint={t("Quick toggle: Ctrl+L or the toolbar")} value={s.downloads.speedLimiterEnabled} onChange={(v) => save({ downloads: { speedLimiterEnabled: v } })} />
+        <Toggle title={t("Limit total download speed")} hint={IS_MAC ? t("Quick toggle: ⌘L or the toolbar") : t("Quick toggle: Ctrl+L or the toolbar")} value={s.downloads.speedLimiterEnabled} onChange={(v) => save({ downloads: { speedLimiterEnabled: v } })} />
         <Row title={t("Limit")}>
           <RateField value={s.downloads.speedLimit} onCommit={(v) => save({ downloads: { speedLimit: v } })} label={t("Speed limit")} width={150} />
+        </Row>
+        <Row title={t("Quick limits")} hint={t("In the Limit menu of the status bar")}>
+          <div className="inline">
+            {[0, 1, 2].map((i) => {
+              const saved = s.downloads.speedPresets ?? [10 << 20, 2 << 20, 256 << 10];
+              const presets = [0, 1, 2].map((j) => saved[j] ?? 0);
+              return (
+                <RateField
+                  key={i}
+                  value={presets[i] ?? 0}
+                  onCommit={(v) => save({ downloads: { speedPresets: presets.map((p, j) => (j === i ? v : p)) } })}
+                  label={t("Quick limits")}
+                  width={110}
+                />
+              );
+            })}
+          </div>
         </Row>
       </Group>
       <Group title={t("Queues")}>
@@ -727,6 +1376,19 @@ export function IntegrationList({ status }: { status: IntegrationStatus | null }
     <div className="card">
       {status.browsers.map((b) => {
         const ok = b.registered && b.pointsToThisHost;
+        // A Flatpak or Snap browser is sandboxed: it can't start Prism's helper at all (#170).
+        if (b.installed && b.supported === false) {
+          return (
+            <div className="srow" key={b.browser}>
+              <Icon name="browser" size={18} className="text-tertiary" />
+              <div className="srow__txt">
+                <div className="srow__t1">{b.name ?? b.browser}</div>
+                <div className="srow__t2">{b.note?.startsWith("Snap") ? t("The Snap version can't reach Prism. Install the browser's .deb or .rpm package.") : t("The Flatpak version can't reach Prism. Install the browser's .deb or .rpm package.")}</div>
+              </div>
+              <span className="badge">{t("Not supported")}</span>
+            </div>
+          );
+        }
         return (
           <div className="srow" key={b.browser}>
             <Icon name="browser" size={18} className={b.installed ? "" : "text-tertiary"} />
@@ -748,8 +1410,17 @@ export function IntegrationList({ status }: { status: IntegrationStatus | null }
 }
 
 function BrowserIntegration() {
-  const { status, busy, repair } = useIntegration();
+  const { status: loaded, busy, repair } = useIntegration();
   const live = useExtensionStatus();
+  // The banner, the guide and the browsers all show the status polled every 2 s (#291): the
+  // banner used to keep what it read when the page opened.
+  const status = live.status ?? loaded;
+  // The repaired status comes back from the repair; read the live one again right away so it
+  // doesn't show the old one until the next tick.
+  const repairNow = async () => {
+    await repair();
+    live.refresh();
+  };
   return (
     <>
       <p className="lead">{t("The Prism extension hands downloads and videos to this app through a native messaging host.")}</p>
@@ -769,20 +1440,24 @@ function BrowserIntegration() {
                 ? t("This one was added by hand and doesn't update by itself. Prism's extension is now in the Chrome Web Store: remove this one and add it from the store (steps below).")
                 : t("Browsers don't reload an unpacked extension's files by themselves. Click ↻ Reload next to Prism on the extensions page, or restart the browser; if it stays old, remove it and load it again from the folder below.")
               : status?.lastSeen
-                ? t("Last message {date}", { date: formatDate(status.lastSeen) })
+                ? (
+                    <span data-tip={t("{date} · The extension checks in about once a minute while the browser is open, also when nothing is downloading.", { date: formatDate(status.lastSeen) })}>
+                      {t("Last contact from the extension: {when}", { when: formatAgo(status.lastSeen) })}
+                    </span>
+                  )
                 : t("Install the extension, then open any web page.")}
           </div>
         </div>
         <span className="spacer" />
         {needsRepair(status) && (
-          <button type="button" className="btn btn--primary" disabled={busy} onClick={repair}>
+          <button type="button" className="btn btn--primary" disabled={busy} onClick={() => void repairNow()}>
             <Icon name="refresh-url" size={15} /> {busy ? t("Repairing…") : t("Repair")}
           </button>
         )}
       </div>
       <div className="group">
         <div className="group__t">{t("Install the extension")}</div>
-        <BrowserConnect status={live.status ?? status} connected={live.connected} hideOwnStatus />
+        <BrowserConnect status={status} connected={live.connected} hideOwnStatus />
       </div>
       <div className="group">
         <div className="group__t">{t("Browsers")}</div>
@@ -843,6 +1518,20 @@ function Video({ s }: { s: Settings }) {
             width={140}
           />
         </Row>
+        <Row title={t("Preferred codec")} hint={t("Used when a video comes in several codecs at the same quality")}>
+          <Select
+            label={t("Preferred codec")}
+            value={s.video.preferredCodec ?? ""}
+            onChange={(v) => save({ video: { preferredCodec: v } })}
+            options={[
+              { value: "", label: t("Automatic") },
+              { value: "av1", label: "AV1" },
+              { value: "vp9", label: "VP9" },
+              { value: "h264", label: "H.264" },
+            ]}
+            width={140}
+          />
+        </Row>
         <Row title={t("Container")}>
           <Segmented size="sm" label={t("Container")} value={s.video.container} onChange={(v) => save({ video: { container: v } })} options={["mp4", "mkv", "webm"].map((c) => ({ value: c, label: c.toUpperCase() }))} />
         </Row>
@@ -850,10 +1539,17 @@ function Video({ s }: { s: Settings }) {
           <Segmented size="sm" label={t("Audio format")} value={s.video.audioFormat} onChange={(v) => save({ video: { audioFormat: v } })} options={["mp3", "m4a", "opus", "flac"].map((c) => ({ value: c, label: c.toUpperCase() }))} />
         </Row>
         <Toggle title={t("Embed subtitles")} value={s.video.embedSubtitles} onChange={(v) => save({ video: { embedSubtitles: v } })} />
+        <Toggle title={t("Save subtitles as files")} hint={t("Next to the video, as .srt or .vtt")} value={s.video.writeSubtitles ?? false} onChange={(v) => save({ video: { writeSubtitles: v } })} />
+        {s.video.writeSubtitles && (
+          <Row title={t("Subtitle files")} hint={t("SRT plays in almost every player")}>
+            <Segmented size="sm" label={t("Subtitle files")} value={s.video.subtitleFormat ?? "srt"} onChange={(v) => save({ video: { subtitleFormat: v } })} options={[{ value: "srt", label: "SRT" }, { value: "original", label: t("Original") }]} />
+          </Row>
+        )}
         <Row title={t("Subtitle languages")} hint={t("e.g. en.*, cs, all")}>
           <TextField value={s.video.subtitleLangs} onCommit={(v) => save({ video: { subtitleLangs: v } })} label={t("Subtitle languages")} mono />
         </Row>
         <Toggle title={t("Translate subtitles")} hint={t("When no subtitle exists in your languages, use the platform's translated subtitles instead")} value={s.video.translateSubtitles} onChange={(v) => save({ video: { translateSubtitles: v } })} />
+        <Toggle title={t("Auto-generated subtitles")} hint={t("When a video has none in these languages")} value={s.video.autoSubtitles ?? false} onChange={(v) => save({ video: { autoSubtitles: v } })} />
         <Toggle title={t("Embed thumbnail")} value={s.video.embedThumbnail} onChange={(v) => save({ video: { embedThumbnail: v } })} />
         <Toggle title={t("Embed metadata")} value={s.video.embedMetadata} onChange={(v) => save({ video: { embedMetadata: v } })} />
         <Toggle title={t("Embed chapters")} value={s.video.embedChapters} onChange={(v) => save({ video: { embedChapters: v } })} />
@@ -884,6 +1580,7 @@ function Video({ s }: { s: Settings }) {
           <TextField value={s.video.fileTemplate} onCommit={(v) => save({ video: { fileTemplate: v } })} label={t("File name template")} mono />
         </Row>
         <Toggle title={t("Number playlist videos")} hint={t("Starts each file name with the video's position in the playlist: 01 - Title")} value={s.video.numberPlaylistVideos} onChange={(v) => save({ video: { numberPlaylistVideos: v } })} />
+        <Toggle title={t("Put playlists in their own folder")} hint={t("Named after the playlist, inside the download folder")} value={s.video.playlistFolder ?? false} onChange={(v) => save({ video: { playlistFolder: v } })} />
       </Group>
       <Group title={t("Custom tool paths")}>
         <Row title="yt-dlp" hint={t("Empty = managed by Prism")}>
@@ -908,7 +1605,7 @@ function SchedulerShortcut() {
       <p className="lead">{t("Queues start, stop and run an action on their own schedule.")}</p>
       <Group>
         {queues.map((q) => (
-          <Row key={q.id} title={displayName(q.name)} hint={q.schedule.enabled ? `${scheduleSummary(q)}${next.find(([id]) => id === q.id)?.[1] ? ` · ${t("next {time}", { time: next.find(([id]) => id === q.id)?.[1] ?? "" })}` : ""}` : t("Not scheduled")}>
+          <Row key={q.id} title={displayName(q.name)} hint={q.schedule.enabled ? `${scheduleSummary(q)}${next.find(([id]) => id === q.id)?.[1] ? ` · ${t("next {time}", { time: formatScheduleDateTime(next.find(([id]) => id === q.id)?.[1] ?? "") })}` : ""}` : t("Not scheduled")}>
             <span className={`badge ${q.running ? "badge--accent" : q.schedule.enabled ? "badge--info" : ""}`}>{q.running ? t("Running") : q.schedule.enabled ? t("Scheduled") : t("Manual")}</span>
           </Row>
         ))}
@@ -1002,6 +1699,68 @@ function Advanced({ s }: { s: Settings }) {
   );
 }
 
+/** A setting whose value is text to copy: an MCP config, a command. */
+function CodeRow({ title, hint, code }: { title: string; hint?: ReactNode; code: string }) {
+  const copy = async () => {
+    if (await copyText(code)) toast(t("Copied"), { kind: "success", ms: 2200 });
+  };
+  return (
+    <div className="srow srow--code">
+      <div className="srow__txt">
+        <div className="srow__t1">{title}</div>
+        {hint && <div className="srow__t2">{hint}</div>}
+        <div className="codebox">
+          <pre className="codebox__text">{code}</pre>
+          <button type="button" className="btn btn--sm codebox__copy" onClick={() => void copy()}>
+            <Icon name="copy" size={14} /> {t("Copy")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** AI agents (MCP) and scripts (the command line) control Prism through its helper program
+ *  (prism-native-host), once the user lets them (#232). */
+function Automation({ s }: { s: Settings }) {
+  const [host, setHost] = useState<string | null>(null);
+  useEffect(() => {
+    void api.integrationStatus().then(
+      (st) => setHost(st.hostPath ?? null),
+      () => undefined,
+    );
+  }, []);
+  const path = host || "prism-native-host";
+  const mcp = JSON.stringify({ mcpServers: { prism: { command: path, args: ["mcp"] } } }, null, 2).replace(/\[\s+"mcp"\s+\]/, '["mcp"]');
+  const examples = [
+    "prism-native-host add https://example.com/file.zip --wait",
+    "prism-native-host list --status active",
+    "prism-native-host limit 2M",
+    "prism-native-host help commands",
+  ].join("\n");
+  return (
+    <>
+      <Group>
+        <Toggle
+          title={t("Let AI agents and scripts use Prism")}
+          hint={t("They can add downloads, follow them, and pause, resume or take them off the list. Files are never deleted.")}
+          value={!!s.automation?.enabled}
+          onChange={(v) => save({ automation: { enabled: v } })}
+        />
+      </Group>
+      <Group title={t("AI agents (MCP)")}>
+        <CodeRow title={t("MCP server")} hint={t("Add this to your agent's MCP settings (Claude, Cursor, VS Code and other apps with MCP).")} code={mcp} />
+        <CodeRow title="Claude Code" code={`claude mcp add prism -- "${path}" mcp`} />
+        <Row title={t("What agents can do")} hint={t("Download files, videos and magnet links, follow downloads and wait for them, pause, resume, take them off the list, start queues, set a speed limit and read statistics.")} />
+      </Group>
+      <Group title={t("Command line")}>
+        <CodeRow title={t("Program")} hint={t("Prism's helper program, also used by the browser extension")} code={path} />
+        <CodeRow title={t("Examples")} hint={t("Run them with the program's full path, or from its folder.")} code={examples} />
+      </Group>
+    </>
+  );
+}
+
 export const SHORTCUTS: [string, string][] = [
   ["Ctrl N", tk("Add URL")],
   ["Ctrl K / Ctrl F", tk("Search")],
@@ -1009,11 +1768,12 @@ export const SHORTCUTS: [string, string][] = [
   ["Space", tk("Pause / resume selected")],
   ["Enter", tk("Open finished file / details")],
   ["Delete", tk("Delete selected (Shift: with files)")],
-  ["F2", tk("Properties")],
+  ["F2", IS_MAC ? tk("Get Info") : tk("Properties")],
   ["Ctrl C", tk("Copy links of selected")],
   ["Ctrl L", tk("Toggle speed limiter")],
   ["Ctrl ,", tk("Settings")],
   ["Ctrl Shift M", tk("Mini window")],
+  ["Ctrl + / Ctrl - / Ctrl 0", tk("Bigger / smaller interface / back to its size")],
   ["↑ ↓ Home End", tk("Move selection (Shift extends)")],
   ["Esc", tk("Close dialog / clear search")],
 ];
@@ -1024,7 +1784,7 @@ function Shortcuts() {
       {SHORTCUTS.map(([k, label]) => (
         <Row key={k} title={t(label)}>
           <span className="kbds">
-            {k.split(" / ").map((combo) => (
+            {keyLabel(k).split(" / ").map((combo) => (
               <span key={combo} className="kbd-combo">
                 {combo.split(" ").map((p) => (
                   <span key={p} className="kbd">

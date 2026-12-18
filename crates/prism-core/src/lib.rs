@@ -5,8 +5,10 @@
 //! monitoring, antivirus scanning and OS integration. The Tauri shell is a thin
 //! layer over this crate, which keeps all business logic testable headlessly.
 
+pub mod announcements;
 pub mod antivirus;
 pub mod browser;
+pub mod archive;
 pub mod categories;
 pub mod clipboard;
 pub mod db;
@@ -25,6 +27,7 @@ pub mod stream;
 mod rt;
 pub mod scheduler;
 pub mod settings;
+pub mod stats;
 mod zipdir;
 
 /// User agent used when neither the browser nor the user supplied one.

@@ -42,6 +42,9 @@ pub struct CaptureInfo {
     pub exists: bool,
     /// The server asked for credentials.
     pub needs_auth: bool,
+    /// A download of the same address already in the list (#221), the newest one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already: Option<String>,
 }
 
 /// One candidate link in a batch ("Download all links") selection dialog.
@@ -133,6 +136,12 @@ pub enum CoreEvent {
     /// A download finished (UI shows the completion dialog / notification).
     Completed(DownloadItem),
     Failed(DownloadItem),
+    /// "Open when finished" (#391): the app opens `path` (the file, or the folder an archive
+    /// was extracted into) with the system's app, as "Open" does.
+    OpenFile {
+        id: String,
+        path: PathBuf,
+    },
     QueueFinished {
         queue_id: String,
         name: String,
@@ -150,7 +159,7 @@ pub enum CoreEvent {
         body: String,
     },
     /// A browser download Prism didn't take over: the site lets only a browser download it (a
-    /// bot check), so the browser keeps downloading it.
+    /// bot check, or a file the page makes in the browser), so the browser keeps downloading it.
     LeftToBrowser {
         host: String,
     },

@@ -25,6 +25,10 @@ pub struct UpdateInfo {
 /// package manager and the portable zip must stay portable — those get the website instead.
 fn can_self_update() -> bool {
     use tauri::utils::config::BundleType;
+    // Microsoft Store installs are updated by the Store.
+    if crate::packaged::is_packaged() {
+        return false;
+    }
     let portable = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join("portable.txt").exists()))
@@ -39,10 +43,33 @@ fn can_self_update() -> bool {
     }
 }
 
+/// Where the updater looks for `latest.json` (tauri.conf.json); its host decides whether the
+/// bypass list applies.
+const UPDATE_ENDPOINT: &str =
+    "https://github.com/FortoGraphy/prism-download-manager/releases/latest/download/latest.json";
+
+/// The updater, through the proxy set in Settings › Proxy (#381). Without one it keeps its
+/// own behaviour: the system proxy.
+fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
+    let mut builder = app.updater_builder();
+    if let Some(core) = app.try_state::<Core>()
+        && let Some(proxy) = core.proxy_url_for(UPDATE_ENDPOINT)
+    {
+        match url::Url::parse(&proxy) {
+            Ok(url) => builder = builder.proxy(url),
+            Err(e) => tracing::warn!("update check: proxy ignored: {e}"),
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> CmdResult<Option<UpdateInfo>> {
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    let update = updater.check().await.map_err(|e| {
+    // The Store installs updates itself: never offer a download from GitHub there.
+    if crate::packaged::is_packaged() {
+        return Ok(None);
+    }
+    let update = updater(&app)?.check().await.map_err(|e| {
         tracing::info!("update check failed: {e}");
         e.to_string()
     })?;
@@ -59,9 +86,7 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     if !can_self_update() {
         return Err("This installation is updated by your package manager or by hand.".into());
     }
-    let update = app
-        .updater()
-        .map_err(|e| e.to_string())?
+    let update = updater(&app)?
         .check()
         .await
         .map_err(|e| e.to_string())?
@@ -96,7 +121,7 @@ async fn install_and_restart(
         if let Err(e) = update.install(bytes) {
             tracing::error!("installing the update failed: {e}");
         }
-        app.restart();
+        restart_with_window(app);
     }
     #[cfg(not(windows))]
     {
@@ -104,8 +129,57 @@ async fn install_and_restart(
         update
             .install(bytes)
             .map_err(|e| format!("Install failed: {e}"))?;
+        #[cfg(target_os = "macos")]
+        clear_quarantine().await;
         shutdown_for_restart(app).await;
+        restart_with_window(app);
+    }
+}
+
+/// macOS: an update installed over an app that was downloaded by a browser could come out
+/// quarantined, and Gatekeeper then refused to open it (#406). The user already allowed Prism
+/// and the updater has checked the update's signature, so its own bundle is let go, as other
+/// Mac updaters do.
+#[cfg(target_os = "macos")]
+async fn clear_quarantine() {
+    let Some(bundle) = std::env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .find(|p| p.extension().is_some_and(|e| e == "app"))
+            .map(std::path::Path::to_path_buf)
+    }) else {
+        return;
+    };
+    let done = tokio::process::Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&bundle)
+        .output()
+        .await;
+    match done {
+        Ok(o) if o.status.success() => tracing::info!("the update can open right away"),
+        Ok(o) => tracing::info!("xattr: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        Err(e) => tracing::warn!("xattr: {e}"),
+    }
+}
+
+/// Starts the new version with its window open. The update was installed from the window, but a
+/// restart passes on this run's arguments, and a Prism that started at login has `--background`:
+/// on a Mac the new version then came up with only its Dock icon. Done on the main thread, as
+/// Tauri's own restart does (its tray icons must be dropped there).
+fn restart_with_window(app: &AppHandle) -> ! {
+    let mut env = app.env();
+    env.args_os
+        .retain(|a| a != "--background" && a != "--minimized");
+    let handle = app.clone();
+    let on_main = app.run_on_main_thread(move || {
+        handle.cleanup_before_exit();
+        tauri::process::restart(&env);
+    });
+    if on_main.is_err() {
+        // No event loop to run it: Tauri's own restart, with the arguments as they are.
         app.restart();
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }
 

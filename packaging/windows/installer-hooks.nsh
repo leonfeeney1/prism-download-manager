@@ -2,6 +2,9 @@
 ; Registers the browser native messaging host and the magnet: link handler for the
 ; current user, and removes them again on uninstall.
 
+; Show the install log on the progress page instead of hiding it behind "Show details".
+ShowInstDetails show
+
 ; The browser keeps the native messaging host running while the extension is connected, which
 ; locks prism-native-host.exe. Stop it before files are replaced or removed; the extension
 ; reconnects on its own afterwards. Copies moved aside by an earlier update (see below) go too.
@@ -41,6 +44,18 @@
   WriteRegStr HKCU "Software\Classes\magnet" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\magnet\DefaultIcon" "" "$INSTDIR\prism.exe,0"
   WriteRegStr HKCU "Software\Classes\magnet\shell\open\command" "" '"$INSTDIR\prism.exe" "%1"'
+  ; Windows offers only registered applications in "Select an app to open this 'magnet' link"
+  ; and in Default apps, once another program has claimed magnet links (#197): Prism's own
+  ; ProgID, its capabilities, and its entry in RegisteredApplications.
+  WriteRegStr HKCU "Software\Classes\Prism.Magnet" "" "Magnet link"
+  WriteRegStr HKCU "Software\Classes\Prism.Magnet" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\Prism.Magnet\DefaultIcon" "" "$INSTDIR\prism.exe,0"
+  WriteRegStr HKCU "Software\Classes\Prism.Magnet\shell\open\command" "" '"$INSTDIR\prism.exe" "%1"'
+  WriteRegStr HKCU "Software\Prism\Capabilities" "ApplicationName" "Prism"
+  WriteRegStr HKCU "Software\Prism\Capabilities" "ApplicationDescription" "Download manager for files, videos and torrents"
+  WriteRegStr HKCU "Software\Prism\Capabilities" "ApplicationIcon" "$INSTDIR\prism.exe,0"
+  WriteRegStr HKCU "Software\Prism\Capabilities\URLAssociations" "magnet" "Prism.Magnet"
+  WriteRegStr HKCU "Software\RegisteredApplications" "Prism" "Software\Prism\Capabilities"
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
@@ -51,4 +66,10 @@
   ReadRegStr $0 HKCU "Software\Classes\magnet\shell\open\command" ""
   StrCmp $0 '"$INSTDIR\prism.exe" "%1"' 0 +2
     DeleteRegKey HKCU "Software\Classes\magnet"
+  ; Prism's registration as a magnet handler (#197), when it belongs to this installation.
+  ReadRegStr $0 HKCU "Software\Classes\Prism.Magnet\shell\open\command" ""
+  StrCmp $0 '"$INSTDIR\prism.exe" "%1"' 0 +4
+    DeleteRegKey HKCU "Software\Classes\Prism.Magnet"
+    DeleteRegKey HKCU "Software\Prism\Capabilities"
+    DeleteRegValue HKCU "Software\RegisteredApplications" "Prism"
 !macroend

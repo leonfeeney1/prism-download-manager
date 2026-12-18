@@ -1,6 +1,7 @@
 import { IS_FIREFOX, api } from '../shared/api';
 import { buildCookieHeader, mergeCookieHeaders, pickCookieStoreId, storeCookiesToAdd } from '../shared/cookies';
 import type { BrowserName } from '../shared/protocol';
+import { locksAccount } from '../shared/rules';
 import { getConnection } from './state';
 
 export const userAgent = (): string => navigator.userAgent;
@@ -20,6 +21,17 @@ export function detectBrowser(): BrowserName {
 }
 
 /**
+ * How long a captured download waits for the app (#130, #98): longer than the host takes to
+ * start the app (8 s) and the app to try the link (2.5 s). The browser holds its own download
+ * meanwhile; the request carries a deadline, after which the app opens no dialog, so a reply
+ * that comes too late never leaves both the browser and Prism downloading the file.
+ */
+export const CAPTURE_TIMEOUT_MS = 20_000;
+
+/** The app must answer a captured download this much before the extension stops waiting. */
+export const CAPTURE_DEADLINE_MARGIN_MS = 2_000;
+
+/**
  * Timeout for user-initiated requests: short when the app is known to be up,
  * long enough for the host to launch it (8 s) otherwise.
  */
@@ -32,12 +44,17 @@ export function actionTimeout(): number {
  * For a captured download (`capture`, which a page can start on its own), stored SameSite=Strict
  * cookies are added only where the browser itself would have sent them (`storeCookiesToAdd`). The
  * menus, the video button and the popup act on the user's own click and keep the full store.
+ * A site that locks accounts (`ACCOUNT_LOCK_SITES`) gets no cookies at all, not even the browser's own.
  */
 export async function cookieHeaderFor(url: string, incognito: boolean, sent?: string, capture?: { initiator: string | undefined }): Promise<string> {
+  if (locksAccount(url)) return '';
   let fromStore = '';
   try {
     let storeId: string | undefined;
-    if (incognito) storeId = pickCookieStoreId(await api.cookies.getAllCookieStores(), true);
+    if (incognito) {
+      storeId = pickCookieStoreId(await api.cookies.getAllCookieStores(), true);
+      if (!storeId) return mergeCookieHeaders(sent, '');
+    }
     const details: chrome.cookies.GetAllDetails = { url };
     if (storeId) details.storeId = storeId;
     const stored = await api.cookies.getAll(details);

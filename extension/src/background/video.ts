@@ -1,18 +1,16 @@
+import { t } from '../shared/i18n';
 /** Floating video button + popup media actions. */
 import type { NativeError } from '../shared/correlator';
 import { type ElementSource, type MediaItem, elementMedia, mediaDetail, mediaLabel, visibleMedia } from '../shared/media';
 import type { VideoOption, VideoOptionsResult } from '../shared/messages';
 import type { VideoRequest, VideoStream } from '../shared/protocol';
-import { siteMatches } from '../shared/rules';
+import { isExcluded, isVideoSite, locksAccount } from '../shared/rules';
 import { variantOptions } from '../shared/variants';
+import { bestTitle } from '../shared/titles';
 import { actionTimeout, cookieHeaderFor, tabInfo, userAgent } from './context';
 import { native } from './native';
 import { getTabMedia } from './sniffer';
 import { getState } from './state';
-
-export function isVideoSite(url: string | undefined, sites: string[]): boolean {
-  return !!url && sites.some((s) => siteMatches(url, s));
-}
 
 export function streamOf(m: MediaItem): VideoStream {
   return {
@@ -68,26 +66,26 @@ function noticeFor(err: NativeError): string {
   switch (err.code) {
     case 'host_missing':
     case 'host_forbidden':
-      return 'Browser integration is not installed — open Prism › Settings › Browser integration.';
+      return t('videoIntegrationMissing');
     case 'app_not_running':
     case 'app_unreachable':
-      return "Prism isn't running — showing streams found on this page.";
+      return t('videoPrismNotRunning');
     case 'timeout':
-      return 'Prism took too long to read this page — showing streams found on this page.';
+      return t('videoProbeTimeout');
     case 'not_a_video_page':
       return err.message;
     default:
       // yt-dlp's own text is long and technical ("please report this issue…"): console only.
       console.debug('[prism] probeVideo failed:', err.message);
       if (/couldn't read the cookies/i.test(err.message)) {
-        return "Prism couldn't read your browser's cookies (Settings › Video & streams › Cookies from browser) — showing streams found on this page.";
+        return t('videoCookiesFailed');
       }
       if (/sign in|log in|logged-in|login required|private/i.test(err.message)) {
-        return 'This video needs you to be signed in: sign in to the site in this browser and try again.';
+        return t('videoLoginRequired');
       }
       // Prism 1.0.6+ already answers in plain words; older apps pass yt-dlp's text through.
       if (err.code === 'app_error' && !/yt-dlp/i.test(err.message) && err.message.length < 200) return err.message;
-      return "Prism couldn't get this video's formats — showing streams found on this page (some may be video or audio only).";
+      return t('videoFormatsFailed');
   }
 }
 
@@ -96,6 +94,10 @@ export async function videoOptions(
   tab: chrome.tabs.Tab | undefined,
 ): Promise<VideoOptionsResult> {
   const st = await getState();
+  // "Never capture on these sites" covers the video button too: no yt-dlp, no manifests, no cookies.
+  if (isExcluded([msg.pageUrl, msg.postUrl, tab?.url], st.settings.excludedSites)) {
+    return { source: 'sniffed', options: [], notice: t('videoSiteExcluded') };
+  }
   let notice: string | undefined;
   if (isVideoSite(msg.pageUrl, st.settings.videoSites) || isVideoSite(tab?.url, st.settings.videoSites)) {
     // On a feed / profile / listing the hovered post, not the page (which yt-dlp can't read or
@@ -117,7 +119,7 @@ export async function videoOptions(
         ...(f.note ? { detail: f.note } : {}),
       }));
       if (options.length) return { source: 'probe', pageUrl, ...(reply.title ? { title: reply.title } : {}), options };
-      notice = 'Prism found no downloadable formats on this page.';
+      notice = t('videoNoFormats');
     } catch (e) {
       notice = noticeFor(e as NativeError);
     }
@@ -131,7 +133,8 @@ export async function videoOptions(
   const incognito = !!tab?.incognito;
   let budget = EXPAND_MAX;
   const entries = (m: MediaItem, group: VideoOption['group']) =>
-    (m.kind === 'hls' || m.kind === 'dash') && budget-- > 0 ? expandStream(m, group, msg.pageUrl, incognito) : Promise.resolve([option(m, group)]);
+    (m.kind === 'hls' || m.kind === 'dash') && !locksAccount(m.url, m.frameUrl, msg.pageUrl, tab?.url) && budget-- > 0
+      ? expandStream(m, group, msg.pageUrl, incognito) : Promise.resolve([option(m, group)]);
   const expanded = await Promise.all([...own.map((m) => entries(m, 'element')), ...rest.map((m) => entries(m, 'stream'))]);
   const options = expanded.flat();
   return { source: 'sniffed', options, ...(notice ? { notice } : {}) };
@@ -161,13 +164,15 @@ export async function sendVideo(pageUrl: string, title: string, option: VideoOpt
         incognito,
       };
   const reply = await native.request(msg, { timeoutMs: actionTimeout() });
-  if (reply.accepted === false) throw new Error('Prism declined the video');
+  if (reply.accepted === false) throw new Error(t('videoDeclined'));
 }
 
 /** Popup "Download" on a sniffed media item. */
 export async function downloadMedia(tabId: number, key: string): Promise<void> {
   const tab = await tabInfo(tabId);
   const m = (await getTabMedia(tabId)).find((x) => x.key === key);
-  if (!m) throw new Error('media item is gone (page navigated?)');
-  await sendVideo(tab?.url ?? m.frameUrl ?? '', tab?.title ?? m.name, { id: `s:${m.key}`, label: mediaLabel(m), group: 'stream', stream: streamOf(m) }, tab);
+  if (!m) throw new Error(t('mediaGone'));
+  // The tab's title without "(3) " and " | Facebook"; the stream's name when the tab names only the site (#321).
+  const title = bestTitle(tab?.title, m.name) || tab?.title || m.name;
+  await sendVideo(tab?.url ?? m.frameUrl ?? '', title, { id: `s:${m.key}`, label: mediaLabel(m), group: 'stream', stream: streamOf(m) }, tab);
 }

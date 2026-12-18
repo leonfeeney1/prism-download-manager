@@ -55,6 +55,9 @@ pub struct FileOptions {
     pub seed: u64,
     /// Honour `Range` requests (`ranges=0` disables: always `200` without `Accept-Ranges`).
     pub ranges: bool,
+    /// Honour a `Range` only when it starts at byte 0 and answer any other with the whole file
+    /// (`200`), like Bandcamp's download server (#336) (`ranges_from_zero=1`).
+    pub ranges_from_zero: bool,
     /// Per-connection throttle in bytes/s, 0 = unlimited (`throttle=2M`).
     pub throttle: u64,
     /// Throttle only the connection with this 0-based accept index (`slow_conn=1`) ...
@@ -63,7 +66,8 @@ pub struct FileOptions {
     pub slow_rate: u64,
     /// Drop the connection after sending this many body bytes of a response (`drop_after=1M`).
     pub drop_after: Option<u64>,
-    /// Probability (0..1) of dropping the connection before each 64 KiB block (`drop_prob=0.01`).
+    /// Probability (0..1) of dropping the connection before each body block after the first
+    /// (`drop_prob=0.01`): mid-stream drops, with the response already under way.
     pub drop_prob: f64,
     /// Delay before the response headers (`ttfb_ms=500`).
     pub ttfb: Duration,
@@ -83,6 +87,14 @@ pub struct FileOptions {
     pub auth: AuthMode,
     /// For `/expiring/...` routes: lifetime of the URL after its first request (`ttl_ms=2000`).
     pub ttl: Option<Duration>,
+    /// Serve the same bytes as this many uploads with their own ETags, chosen by connection
+    /// (`copies=2`), like a CDN in front of two copies of a file.
+    pub copies: u64,
+    /// Send Azure's `x-ms-blob-content-md5`, the same for every copy (`md5=1`).
+    pub content_md5: bool,
+    /// A `Content-Encoding` header for a blob that already holds bytes in that coding
+    /// (`encoding=gzip`), sent whatever the request's `Accept-Encoding` says, as S3 does.
+    pub content_encoding: Option<String>,
 }
 
 impl Default for FileOptions {
@@ -91,6 +103,7 @@ impl Default for FileOptions {
             size: 1 << 20,
             seed: 1,
             ranges: true,
+            ranges_from_zero: false,
             throttle: 0,
             slow_conn: None,
             slow_rate: 0,
@@ -105,6 +118,9 @@ impl Default for FileOptions {
             chunked: false,
             auth: AuthMode::None,
             ttl: None,
+            copies: 1,
+            content_md5: false,
+            content_encoding: None,
         }
     }
 }
@@ -117,6 +133,7 @@ impl FileOptions {
                 "size" => self.size = parse_size(v)?,
                 "seed" => self.seed = v.parse().map_err(|_| format!("bad seed {v:?}"))?,
                 "ranges" => self.ranges = parse_bool(v)?,
+                "ranges_from_zero" => self.ranges_from_zero = parse_bool(v)?,
                 "throttle" => self.throttle = parse_size(v)?,
                 "slow_conn" => {
                     self.slow_conn = Some(v.parse().map_err(|_| format!("bad slow_conn {v:?}"))?)
@@ -134,6 +151,7 @@ impl FileOptions {
                 "weak_etag" => self.weak_etag = parse_bool(v)?,
                 "lm" => self.last_modified = parse_bool(v)?,
                 "cd" => self.content_disposition = Some(v.clone()),
+                "encoding" => self.content_encoding = Some(v.clone()),
                 "type" => self.content_type = v.clone(),
                 "chunked" => self.chunked = parse_bool(v)?,
                 "auth" => {
@@ -144,6 +162,13 @@ impl FileOptions {
                         other => return Err(format!("bad auth {other:?}")),
                     }
                 }
+                "copies" => {
+                    self.copies = v
+                        .parse::<u64>()
+                        .map_err(|_| format!("bad copies {v:?}"))?
+                        .max(1)
+                }
+                "md5" => self.content_md5 = parse_bool(v)?,
                 "ttl_ms" => {
                     self.ttl = Some(Duration::from_millis(
                         v.parse().map_err(|_| format!("bad ttl_ms {v:?}"))?,

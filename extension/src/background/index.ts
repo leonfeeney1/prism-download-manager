@@ -5,7 +5,8 @@
 import { IS_FIREFOX, api } from '../shared/api';
 import type { NativeError } from '../shared/correlator';
 import type { ActionResult, InternalMessage, PopupState } from '../shared/messages';
-import { visibleMedia } from '../shared/media';
+import { streamRowCount, visibleMedia } from '../shared/media';
+import { initLanguage, onLanguageChange } from '../shared/i18n';
 import { PROTOCOL_VERSION } from '../shared/protocol';
 import { normalizeSettings } from '../shared/settings';
 import { reflectConnection, setTabCount } from './badge';
@@ -15,9 +16,12 @@ import { EXTENSION_VERSION, actionTimeout, detectBrowser, tabInfo, userAgent } f
 import { createMenus, handleMenuClick, initMenus, sendSingleLink } from './menus';
 import { native } from './native';
 import { initRequestTracking } from './requests';
-import { getTabMedia, initSniffer } from './sniffer';
+import { clearTab, getTabMedia, initSniffer, onTabMediaChanged } from './sniffer';
 import { applyAppSettings, getConnection, getState, markConnected, markFailure, onConnectionChange, updateState } from './state';
+import { isAllowedSender } from './sender';
 import { downloadMedia, sendVideo, videoOptions } from './video';
+
+export { isAllowedSender };
 
 // ---- wiring -------------------------------------------------------------------
 
@@ -30,9 +34,18 @@ native.onResult((ok, err, reply) => {
   }
 });
 onConnectionChange(reflectConnection);
+onLanguageChange(() => {
+  void createMenus();
+  reflectConnection(getConnection());
+});
+void initLanguage();
 
 initRequestTracking();
 initSniffer();
+// An open popup follows the page: streams arriving while it's open, a navigation clearing the list.
+onTabMediaChanged((tabId) => {
+  api.runtime.sendMessage({ kind: 'mediaChanged', tabId }).catch(() => {});
+});
 if (IS_FIREFOX) initFirefoxCapture();
 else initChromiumCapture();
 initMenus();
@@ -54,7 +67,7 @@ async function hello(noLaunch = true, forceSettings = false): Promise<void> {
     { type: 'hello', protocol: PROTOCOL_VERSION, version: EXTENSION_VERSION, browser: detectBrowser(), userAgent: userAgent(), ...(kind ? { installType: kind } : {}) },
     { noLaunch, timeoutMs: noLaunch ? 4000 : 12000 },
   );
-  await applyAppSettings(reply.settings, reply.app?.version, forceSettings);
+  await applyAppSettings(reply.settings, reply.app?.version, forceSettings, reply.language);
 }
 
 function helloQuietly(): void {
@@ -91,7 +104,7 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
     case 'popupState': {
       const [state, media, tab] = await Promise.all([getState(), getTabMedia(msg.tabId), tabInfo(msg.tabId)]);
       const visible = visibleMedia(media);
-      setTabCount(msg.tabId, visible.length);
+      setTabCount(msg.tabId, streamRowCount(media));
       return { connection: getConnection(), media: visible, state, ...(tab?.url ? { tabUrl: tab.url } : {}) } satisfies PopupState;
     }
     case 'refreshStatus':
@@ -106,6 +119,9 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
       return getConnection();
     case 'downloadMedia':
       await downloadMedia(msg.tabId, msg.key);
+      return { ok: true } satisfies ActionResult;
+    case 'clearMedia':
+      clearTab(msg.tabId);
       return { ok: true } satisfies ActionResult;
     case 'collect': {
       const count = await collectAndSend(msg.tabId, msg.mode, msg.frameId);
@@ -130,6 +146,12 @@ async function handle(msg: InternalMessage, sender: chrome.runtime.MessageSender
 
 api.runtime.onMessage.addListener((msg: InternalMessage, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object' || !('kind' in msg)) return false;
+  // Our own broadcast to the popup (Firefox delivers it to the background page too).
+  if ((msg as { kind?: string }).kind === 'mediaChanged') return false;
+  if (!isAllowedSender(msg.kind, sender, api.runtime.id, api.runtime.getURL(''))) {
+    sendResponse({ ok: false, error: 'unauthorized sender' } satisfies ActionResult);
+    return false;
+  }
   handle(msg, sender).then(
     (r) => sendResponse(r),
     (e: Error & { code?: string }) => sendResponse({ ok: false, error: e.message, code: e.code } satisfies ActionResult & { code?: string }),
@@ -144,6 +166,7 @@ Object.assign(globalThis, {
     lastCapture,
     bypass,
     getConnection,
+    getTabMedia,
     collectAndSend,
     sendSingleLink,
     handleMenuClick,

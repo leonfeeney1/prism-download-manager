@@ -4,16 +4,19 @@ import { FileTile, ProgressBar } from "../components/Visuals";
 import { WindowFrame } from "../components/WindowFrame";
 import { Icon } from "../design/icons";
 import { api, inTauri } from "../lib/api";
+import { useThrottledStore } from "../lib/asleep";
 import { formatDuration, formatSpeed } from "../lib/format";
 import { t } from "../lib/i18n";
 import { formatPct, progressOf, statusView } from "../lib/present";
 import { isActive, useApp } from "../lib/store";
 import { attempt } from "../lib/ui";
+import { windowScale } from "../lib/zoom";
 
 /** Always-on-top glass strip with the active downloads; click opens the main window. */
 export default function MiniWindow() {
   const ids = useApp(useShallow((s) => Object.values(s.items).filter((i) => !i.trashed && (isActive(s.progress[i.id]?.status ?? i.status) || i.status === "queued")).sort((a, b) => a.position - b.position).map((i) => i.id)));
-  const speed = useApp((s) => Object.values(s.progress).reduce((sum, p) => sum + (p.speed || 0), 0));
+  // Twice a second is plenty for a window that stays on top while downloads run (#396).
+  const speed = useThrottledStore(useApp, (s) => Object.values(s.progress).reduce((sum, p) => sum + (p.speed || 0), 0), 500);
   const show = () => void attempt(api.showMain());
   useFitHeight(Math.min(ids.length, 6));
   return (
@@ -42,7 +45,7 @@ export default function MiniWindow() {
 
 function MiniRow({ id, onOpen }: { id: string; onOpen: () => void }) {
   const item = useApp((s) => s.items[id]);
-  const progress = useApp((s) => s.progress[id]);
+  const progress = useThrottledStore(useApp, (s) => s.progress[id], 500);
   if (!item) return null;
   const p = progressOf(item, progress);
   const sv = statusView(item, progress);
@@ -61,8 +64,14 @@ function MiniRow({ id, onOpen }: { id: string; onOpen: () => void }) {
   );
 }
 
-/** Shrink/grow the window to its content, keeping the bottom edge in place (it sits above the taskbar). */
+/** The mini window's width at 100 %, as `spec("mini")` in windows.rs. */
+const MINI_WIDTH = 360;
+
+/** Shrink/grow the window to its content, keeping the bottom edge in place (it sits above the
+ *  taskbar), and its right edge when the interface size changes its width (#86). */
 function useFitHeight(rows: number) {
+  // The page may be zoomed (#86): the window is taller by as much.
+  const zoom = useApp((s) => windowScale(s.settings));
   useLayoutEffect(() => {
     if (!inTauri) return;
     // The frame fills the window, so measure its parts instead of the frame itself.
@@ -70,15 +79,17 @@ function useFitHeight(rows: number) {
     const list = document.querySelector<HTMLElement>(".mini__list");
     if (!title || !list) return;
     const listStyle = getComputedStyle(list);
-    const height = Math.ceil(title.offsetHeight + list.scrollHeight + parseFloat(listStyle.marginTop) + parseFloat(listStyle.marginBottom) + 2);
+    const height = Math.ceil((title.offsetHeight + list.scrollHeight + parseFloat(listStyle.marginTop) + parseFloat(listStyle.marginBottom) + 2) * zoom);
     void (async () => {
       const { getCurrentWindow, LogicalSize, PhysicalPosition } = await import("@tauri-apps/api/window");
       const win = getCurrentWindow();
-      const [scale, pos, size] = await Promise.all([win.scaleFactor(), win.outerPosition(), win.outerSize()]);
+      const [scale, pos, inner] = await Promise.all([win.scaleFactor(), win.outerPosition(), win.innerSize()]);
+      const width = Math.round(MINI_WIDTH * zoom);
       const target = Math.round(height * scale);
-      if (Math.abs(target - size.height) < 2) return;
-      await win.setSize(new LogicalSize(size.width / scale, height));
-      await win.setPosition(new PhysicalPosition(pos.x, pos.y + size.height - target));
+      const wider = Math.round(width * scale) - inner.width;
+      if (Math.abs(target - inner.height) < 2 && Math.abs(wider) < 2) return;
+      await win.setSize(new LogicalSize(Math.abs(wider) < 2 ? inner.width / scale : width, height));
+      await win.setPosition(new PhysicalPosition(Math.abs(wider) < 2 ? pos.x : pos.x - wider, pos.y + inner.height - target));
     })().catch(() => undefined);
-  }, [rows]);
+  }, [rows, zoom]);
 }

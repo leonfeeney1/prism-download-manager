@@ -9,18 +9,26 @@
 mod agent;
 mod capture;
 mod checks;
+mod control;
+mod extract;
 mod grab;
 mod jobs;
 mod peek;
 mod queues;
+mod received;
 
 pub use agent::AgentOutcome;
 
+pub(crate) use capture::wildcard;
 pub use capture::{
     BatchDecision, CaptureDecision, NewItem, ONE_AT_A_TIME_QUEUE, StartMode, VideoDecision,
     VideoEntry,
 };
 pub use checks::LinkCheck;
+pub use extract::{
+    ArchiveNote, ArchiveState, ExtractOutcome, archive_note, is_extractable, open_choice,
+    opens_when_finished,
+};
 pub use jobs::ItemDetails;
 pub use jobs::SourceStatus;
 pub use peek::{PeekProblem, ZipFile};
@@ -189,10 +197,18 @@ impl Core {
         }
 
         let mut items: HashMap<String, DownloadItem> = HashMap::new();
+        // What was running when the app died, to start again with "Continue downloads" (#213).
+        let mut interrupted: Vec<(String, bool)> = Vec::new();
         for mut item in db.downloads()? {
             // Anything that was running when the app died is resumable from its checkpoint.
             if item.status.is_active() || item.status == Status::Queued {
+                if !item.trashed {
+                    interrupted.push((item.id.clone(), item.status == Status::Queued));
+                }
                 item.status = Status::Paused;
+                db.upsert_download(&item)?;
+            }
+            if extract::interrupted(&mut item) {
                 db.upsert_download(&item)?;
             }
             items.insert(item.id.clone(), item);
@@ -299,11 +315,27 @@ impl Core {
         }
         // After an in-app update: continue what was running before the restart.
         core.resume_after_restart();
+        // Closed with downloads running and "Continue downloads when Prism starts" on (#213).
+        if core.settings().downloads.continue_on_start {
+            core.continue_items(interrupted);
+        }
         // HLS/DASH need ffmpeg to join video and audio: find it now, not only after an update.
         let c = core.clone();
         tokio::spawn(async move { c.sync_ffmpeg_path().await });
         let c = core.clone();
         tokio::spawn(async move { c.remove_deleted_files().await });
+        // "Remove finished downloads from the list after…" (#224): a minute after start (the
+        // window and the list come first), then every hour. Changing the setting runs it at once.
+        let weak = Arc::downgrade(&core.0);
+        tokio::spawn(async move {
+            let mut wait = Duration::from_secs(60);
+            loop {
+                tokio::time::sleep(wait).await;
+                let Some(inner) = weak.upgrade() else { break };
+                Core(inner).remove_old_finished().await;
+                wait = Duration::from_secs(3600);
+            }
+        });
         Ok(core)
     }
 
@@ -473,6 +505,13 @@ impl Core {
         self.0.state.lock().settings.clone()
     }
 
+    /// The proxy Settings › Proxy names for a request to `url` made outside the download
+    /// engine (the in-app updater, #381), as one URL with its user name and password inside.
+    /// `None` = no proxy of Prism's own: the system's, or none, or a host on the bypass list.
+    pub fn proxy_url_for(&self, url: &str) -> Option<String> {
+        jobs::explicit_proxy_url(&self.settings(), &url::Url::parse(url).ok()?)
+    }
+
     /// Number of running jobs.
     pub fn active_count(&self) -> usize {
         self.0.state.lock().jobs.len()
@@ -518,6 +557,7 @@ impl Core {
         self.0.video.set_options(jobs::video_options(&s));
         if let Some(t) = self.0.torrent.get() {
             t.set_limits(global, global);
+            t.set_extra_trackers(s.connection.extra_trackers());
         }
         // LAN sharing set through a generic settings patch (e.g. an imported
         // settings file) takes effect best-effort; the UI toggle uses the
@@ -585,6 +625,43 @@ impl Core {
             .max()
             .unwrap_or(0)
             + 1
+    }
+
+    /// "Move to folder…" for several downloads at once (#163): finished files move on disk, and
+    /// downloads not started yet just get the new folder. Running, partly downloaded and torrent
+    /// downloads stay where they are (their partial files and seeding are tied to the folder).
+    /// Returns how many moved and how many stayed.
+    pub fn move_to_folder(&self, ids: &[String], dir: &Path) -> (usize, usize) {
+        let (mut moved, mut kept) = (0, 0);
+        for id in ids {
+            let Some(item) = self.item(id) else { continue };
+            if item.save_dir == dir {
+                moved += 1;
+                continue;
+            }
+            let running = self.0.state.lock().jobs.contains_key(id);
+            let untouched = item.downloaded == 0 && item.resume.is_none();
+            let movable = !running
+                && item.kind != ItemKind::Torrent
+                && !item.trashed
+                && (item.status == Status::Completed || (untouched && !item.status.is_active()));
+            if !movable {
+                kept += 1;
+                continue;
+            }
+            let patch = ItemPatch {
+                save_dir: Some(dir.to_path_buf()),
+                ..Default::default()
+            };
+            match self.update_item(id, patch) {
+                Ok(_) => moved += 1,
+                Err(e) => {
+                    tracing::warn!("move {id} to {}: {e:#}", dir.display());
+                    kept += 1;
+                }
+            }
+        }
+        (moved, kept)
     }
 
     pub fn update_item(&self, id: &str, patch: ItemPatch) -> Result<DownloadItem> {
@@ -785,6 +862,11 @@ impl Core {
             return;
         }
         if crate::extract::detect_archive(&item.file_name).is_some() {
+            if s.archives.auto_extract {
+                // Upstream's archive extraction (after_completion) handles it:
+                // more formats, passwords, delete-after. Never extract twice.
+                return;
+            }
             let dest = match path
                 .parent()
                 .map(|d| d.join(crate::extract::archive_stem(&item.file_name)))
@@ -855,10 +937,27 @@ impl Core {
 
     // ----- start / pause / delete --------------------------------------------------------------
 
-    /// Start items immediately (bypassing queue limits), like IDM's "Resume".
+    /// Start items immediately (bypassing queue limits), like IDM's "Resume". With a limit of
+    /// downloads at once (Settings › Downloads) those past it wait as queued, and `admit`
+    /// starts them as slots free up (#112).
     pub fn start_items(&self, ids: &[String]) {
         let _rt = crate::rt::enter();
+        let limit = self.settings().downloads.max_simultaneous as usize;
         for id in ids {
+            if limit > 0 && self.running_count() >= limit {
+                let wait = self.item(id).is_some_and(|i| {
+                    !i.trashed
+                        && !i.status.is_active()
+                        && !matches!(i.status, Status::Completed | Status::Queued)
+                });
+                if wait {
+                    self.with_item(id, |i| {
+                        i.status = Status::Queued;
+                        i.error = None;
+                    });
+                }
+                continue;
+            }
             if let Err(e) = self.start_item(id) {
                 tracing::warn!("start {id}: {e:#}");
                 self.with_item(id, |i| {
@@ -867,6 +966,15 @@ impl Core {
                 });
             }
         }
+    }
+
+    /// Downloads running now (each holds a slot of the limit of downloads at once).
+    pub(crate) fn running_count(&self) -> usize {
+        let st = self.0.state.lock();
+        st.items
+            .values()
+            .filter(|i| i.status.is_active() || st.jobs.contains_key(&i.id))
+            .count()
     }
 
     pub(crate) fn start_item(&self, id: &str) -> Result<()> {
@@ -880,7 +988,8 @@ impl Core {
                 .cloned()
                 .ok_or_else(|| anyhow!("unknown item"))?
         };
-        if item.trashed || item.status == Status::Completed {
+        // A received file (Prism Send) has nothing to download.
+        if item.trashed || item.status == Status::Completed || item.kind == ItemKind::Received {
             return Ok(());
         }
         self.with_item(id, |i| {
@@ -951,24 +1060,7 @@ impl Core {
         if !self.settings().general.remove_deleted_files {
             return 0;
         }
-        let finished: Vec<(String, PathBuf, PathBuf)> = {
-            let st = self.0.state.lock();
-            st.items
-                .values()
-                .filter(|i| {
-                    i.status == Status::Completed
-                        && !i.trashed
-                        && i.kind != ItemKind::Torrent
-                        && !i.file_name.is_empty()
-                })
-                .map(|i| (i.id.clone(), i.save_dir.clone(), i.path()))
-                .collect()
-        };
-        let gone: Vec<String> = finished
-            .into_iter()
-            .filter(|(_, dir, path)| dir.is_dir() && !path.exists())
-            .map(|(id, _, _)| id)
-            .collect();
+        let gone = self.missing_files();
         if gone.is_empty() {
             return 0;
         }
@@ -982,6 +1074,71 @@ impl Core {
                 0
             }
         }
+    }
+
+    /// "Remove finished downloads from the list after…" (#224): finished downloads that finished
+    /// longer ago leave the list. Their files stay, and so do downloads kept with "Keep in list".
+    /// Returns how many left.
+    pub async fn remove_old_finished(&self) -> usize {
+        let days = self.settings().general.remove_finished_after_days;
+        if days == 0 {
+            return 0;
+        }
+        let cutoff = now_ms() - i64::from(days) * 86_400_000;
+        let old: Vec<String> = {
+            let st = self.0.state.lock();
+            st.items
+                .values()
+                .filter(|i| {
+                    i.status == Status::Completed
+                        && !i.trashed
+                        && !i.pinned
+                        && i.finished_at.is_some_and(|f| f < cutoff)
+                })
+                .map(|i| i.id.clone())
+                .collect()
+        };
+        if old.is_empty() {
+            return 0;
+        }
+        match self.delete_items(&old, false, true).await {
+            Ok(()) => {
+                tracing::info!(
+                    "removed {} finished downloads older than {days} days",
+                    old.len()
+                );
+                old.len()
+            }
+            Err(e) => {
+                tracing::warn!("could not remove old finished downloads: {e:#}");
+                0
+            }
+        }
+    }
+
+    /// Finished downloads whose file is no longer where Prism saved it: moved, renamed or
+    /// deleted outside Prism (#225). Only where the folder itself is there, so an unplugged drive
+    /// or a network share that's away doesn't count as missing. Torrents (folders of files) aren't
+    /// checked.
+    pub fn missing_files(&self) -> Vec<String> {
+        let finished: Vec<(String, PathBuf, PathBuf)> = {
+            let st = self.0.state.lock();
+            st.items
+                .values()
+                .filter(|i| {
+                    i.status == Status::Completed
+                        && !i.trashed
+                        && i.kind != ItemKind::Torrent
+                        && !i.file_name.is_empty()
+                })
+                .map(|i| (i.id.clone(), i.save_dir.clone(), i.path()))
+                .collect()
+        };
+        finished
+            .into_iter()
+            .filter(|(_, dir, path)| dir.is_dir() && !path.exists())
+            .map(|(id, _, _)| id)
+            .collect()
     }
 
     /// Delete items. With `use_trash` (and not `permanent`) they move to Trash and can be
@@ -1071,10 +1228,29 @@ impl Core {
             .lock()
             .items
             .values()
-            .filter(|i| i.status == Status::Completed && !i.trashed)
+            .filter(|i| i.status == Status::Completed && !i.trashed && !i.pinned)
             .map(|i| i.id.clone())
             .collect();
         self.delete_items(&ids, false, false).await
+    }
+
+    /// Keep downloads in the list when "Remove completed" clears the others (#217), or stop.
+    pub fn set_pinned(&self, ids: &[String], pinned: bool) {
+        for id in ids {
+            self.with_item(id, |i| i.pinned = pinned);
+        }
+    }
+
+    /// Settings › Statistics: totals of the downloads finished so far.
+    pub fn statistics(&self) -> Result<crate::stats::Statistics> {
+        // Without the sites hidden from them (PR #380), for the page and for agents alike.
+        let hidden = self.0.state.lock().settings.hidden_statistics_sites.clone();
+        Ok(self.0.db.statistics_excluding(&hidden)?)
+    }
+
+    /// Settings › Statistics › Clear.
+    pub fn clear_statistics(&self) -> Result<()> {
+        Ok(self.0.db.clear_stats()?)
     }
 
     /// Download again from scratch (keeps settings, discards data).
@@ -1084,6 +1260,11 @@ impl Core {
             job.cancel(true);
         }
         let item = self.item(id).ok_or_else(|| anyhow!("unknown item"))?;
+        // Received from another device: there's no address to fetch it from again, and its file
+        // must stay.
+        if item.kind == ItemKind::Received {
+            return Err(anyhow!("A received file can't be downloaded again"));
+        }
         remove_item_files(&item);
         self.with_item(id, |i| {
             i.downloaded = 0;
@@ -1092,6 +1273,7 @@ impl Core {
             i.error = None;
             i.finished_at = None;
             i.trashed = false;
+            extract::clear_note(i);
         });
         self.start_item(id)
     }
@@ -1169,6 +1351,7 @@ impl Core {
             } else {
                 Vec::new()
             },
+            torrent: job.and_then(|j| j.torrent_details(self)),
             item,
         })
     }
@@ -1373,13 +1556,30 @@ impl Core {
         });
         if let Some(item) = item {
             let s = self.settings();
+            if item.status == Status::Completed
+                && s.downloads.mark_of_the_web
+                && !matches!(item.kind, ItemKind::Http | ItemKind::Ftp)
+            {
+                // The Mark of the Web, as the engine gives what it fetches itself.
+                let (url, referer) = (item.url.clone(), item.referer.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    prism_engine::zone::mark_all(&path, &url, referer.as_deref())
+                })
+                .await;
+            }
             if item.status == Status::Completed {
+                // Settings › Statistics.
+                if let Err(e) = self.0.db.add_stats(&[crate::stats::StatEntry::of(&item)]) {
+                    tracing::warn!("statistics: {e}");
+                }
                 if s.sounds.enabled && s.sounds.on_complete {
                     self.emit(CoreEvent::PlaySound {
                         kind: "complete".into(),
                     });
                 }
                 self.emit(CoreEvent::Completed(item.clone()));
+                // Extract it, open it (Settings › Downloads, #339, #391).
+                self.after_completion(&item);
                 // Auto-extract + organize run after completion, in their own
                 // task: extraction of a big archive must not stall the
                 // outcome loop that other finishing jobs wait on.
@@ -1543,13 +1743,21 @@ impl Core {
 
     pub(crate) async fn torrent_engine(&self) -> Result<&prism_torrent::TorrentEngine> {
         let data_dir = self.0.data_dir.clone();
-        let default_dir = self.settings().downloads.default_dir;
+        let settings = self.settings();
+        let default_dir = settings.downloads.default_dir.clone();
+        let proxy = jobs::torrent_proxy_url(&settings);
+        let keep = self.torrents_to_keep();
         let engine = self
             .0
             .torrent
             .get_or_try_init(|| async move {
-                prism_torrent::TorrentEngine::start(&data_dir.join("torrent-session"), default_dir)
-                    .await
+                prism_torrent::TorrentEngine::start(
+                    &data_dir.join("torrent-session"),
+                    default_dir,
+                    &|hash| keep(hash),
+                    proxy,
+                )
+                .await
             })
             .await?;
         let s = self.settings();
@@ -1559,7 +1767,34 @@ impl Core {
             0
         };
         engine.set_limits(global, global);
+        engine.set_extra_trackers(s.connection.extra_trackers());
         Ok(engine)
+    }
+
+    /// Which saved torrents the session should load again: the ones of downloads that aren't
+    /// finished. A finished torrent loaded again holds its files open and brings deleted ones
+    /// back (#82). Torrents no download knows are dropped too, unless an unfinished torrent's
+    /// hash isn't known yet (it might be that one).
+    fn torrents_to_keep(&self) -> impl Fn(&str) -> bool + Send + Sync + 'static {
+        let mut active = std::collections::HashSet::new();
+        let mut finished = std::collections::HashSet::new();
+        let mut unknown = false;
+        for i in self.0.state.lock().items.values() {
+            if i.kind != ItemKind::Torrent {
+                continue;
+            }
+            match (jobs::torrent_hash(i), i.status == Status::Completed) {
+                (Some(h), false) => {
+                    active.insert(h.to_ascii_lowercase());
+                }
+                (Some(h), true) => {
+                    finished.insert(h.to_ascii_lowercase());
+                }
+                (None, false) => unknown = true,
+                (None, true) => {}
+            }
+        }
+        move |hash: &str| active.contains(hash) || (unknown && !finished.contains(hash))
     }
 
     fn start_clipboard_monitor(&self) {
@@ -1610,6 +1845,11 @@ impl Core {
         let Ok(list) = serde_json::from_slice::<Vec<(String, bool)>>(&data) else {
             return;
         };
+        self.continue_items(list);
+    }
+
+    /// Starts again downloads that were running (`false`) or waiting in a queue (`true`).
+    fn continue_items(&self, list: Vec<(String, bool)>) {
         let mut start = Vec::new();
         for (id, queued) in list {
             let Some(item) = self.item(&id) else { continue };
@@ -1717,8 +1957,23 @@ impl Core {
         Ok(serde_json::to_string_pretty(&self.settings())?)
     }
 
+    /// Settings from an exported file. A file can come from anyone, so it doesn't choose which
+    /// programs Prism runs (GHSA-p4jr-mgjh-7vfr): the custom virus scanner's command and its
+    /// arguments, and the yt-dlp and ffmpeg paths stay this computer's. A file that asks for the
+    /// custom scanner keeps the scanner set here; the built-in ones (Auto, Defender, ClamAV) and
+    /// everything else come from the file.
     pub fn import_settings(&self, text: &str) -> Result<Settings> {
-        let s: Settings = serde_json::from_str(text).context("not a Prism settings file")?;
+        let mut s: Settings = serde_json::from_str(text).context("not a Prism settings file")?;
+        let current = self.settings();
+        s.antivirus.command = current.antivirus.command;
+        s.antivirus.args = current.antivirus.args;
+        if s.antivirus.kind == crate::settings::AntivirusKind::Custom {
+            s.antivirus.kind = current.antivirus.kind;
+        }
+        s.video.ytdlp_path = current.video.ytdlp_path;
+        s.video.ffmpeg_path = current.video.ffmpeg_path;
+        // Nor whether agents and scripts may control Prism (#232).
+        s.automation = current.automation;
         self.replace_settings(s)
     }
 
@@ -1731,6 +1986,11 @@ impl Core {
             .compression_method(zip::CompressionMethod::Deflated);
         let mut settings = self.settings();
         settings.proxy.password = String::new();
+        // Which sites someone keeps out of their statistics is nobody else's business.
+        settings.hidden_statistics_sites.clear();
+        for p in &mut settings.archives.passwords {
+            *p = "(set)".into();
+        }
         zip.start_file("settings.json", opts)?;
         zip.write_all(serde_json::to_string_pretty(&settings)?.as_bytes())?;
         let summary: Vec<serde_json::Value> = {
@@ -1801,8 +2061,21 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 fn remove_item_files(item: &DownloadItem) {
-    let _ = std::fs::remove_file(item.path());
+    if file_name_stays_inside(item) {
+        let _ = std::fs::remove_file(item.path());
+    }
     remove_partial_files(item);
+}
+
+/// Whether the item's file name, joined to its folder, stays in that folder. A name can come
+/// from outside (a torrent's, an imported list's): `..`, a root or a drive in it would make a
+/// delete with files remove something else (GHSA-p4jr-mgjh-7vfr).
+fn file_name_stays_inside(item: &DownloadItem) -> bool {
+    use std::path::Component;
+    !item.file_name.is_empty()
+        && Path::new(&item.file_name)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// What was running before a restart for an update (see [`Core::shutdown_for_restart`]).
@@ -1864,14 +2137,107 @@ fn remove_partial_files(item: &DownloadItem) {
             let _ = std::fs::remove_file(&part);
         }
     }
-    let mut part = item.path().into_os_string();
-    part.push(".prismpart");
-    let part = PathBuf::from(part);
-    let _ = std::fs::remove_file(&part);
-    let mut side = part.into_os_string();
-    side.push(".d");
-    let _ = std::fs::remove_dir_all(PathBuf::from(side));
+    if file_name_stays_inside(item) {
+        let mut part = item.path().into_os_string();
+        part.push(".prismpart");
+        let part = PathBuf::from(part);
+        let _ = std::fs::remove_file(&part);
+        let mut side = part.into_os_string();
+        side.push(".d");
+        let _ = std::fs::remove_dir_all(PathBuf::from(side));
+    }
     if item.kind == ItemKind::Video {
         let _ = std::fs::remove_dir_all(jobs::video_temp_dir(item));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #224: finished downloads leave the list after the chosen days; newer ones, unfinished ones
+    /// and kept ones ("Keep in list") stay.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_finished_downloads_leave_the_list_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::start(CoreOptions {
+            data_dir: dir.path().join("data"),
+            ipc: false,
+            clipboard: false,
+        })
+        .await
+        .unwrap();
+        let ids: Vec<String> = core
+            .add_items(
+                (0..4)
+                    .map(|i| NewItem {
+                        url: format!("https://example.invalid/f{i}.zip"),
+                        save_dir: Some(dir.path().join("dl")),
+                        ..Default::default()
+                    })
+                    .collect(),
+                StartMode::Later,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let day = 86_400_000;
+        let set = |id: &str, finished: Option<i64>, pinned: bool| {
+            core.with_item(id, |i| {
+                i.status = if finished.is_some() {
+                    Status::Completed
+                } else {
+                    Status::Paused
+                };
+                i.finished_at = finished;
+                i.pinned = pinned;
+            });
+        };
+        set(&ids[0], Some(now_ms() - 10 * day), false); // old: goes
+        set(&ids[1], Some(now_ms() - day / 2), false); // today: stays
+        set(&ids[2], Some(now_ms() - 10 * day), true); // kept: stays
+        set(&ids[3], None, false); // unfinished: stays
+        assert_eq!(core.remove_old_finished().await, 0, "off by default");
+        core.update_settings(&serde_json::json!({"general": {"removeFinishedAfterDays": 7}}))
+            .unwrap();
+        assert_eq!(core.remove_old_finished().await, 1);
+        assert!(core.item(&ids[0]).is_none());
+        assert!(ids[1..].iter().all(|id| core.item(id).is_some()));
+        core.shutdown().await;
+    }
+
+    /// GHSA-p4jr-mgjh-7vfr: deleting a download with its files removes only what is in its
+    /// folder, whatever its name says.
+    #[test]
+    fn deleting_with_files_stays_in_the_items_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_dir = dir.path().join("dl");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let outside = dir.path().join("precious.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let item = |name: &str| DownloadItem {
+            file_name: name.into(),
+            save_dir: save_dir.clone(),
+            ..Default::default()
+        };
+        let mut hostile = vec!["../precious.txt".to_string()];
+        hostile.push(outside.to_string_lossy().into_owned());
+        for name in &hostile {
+            assert!(!file_name_stays_inside(&item(name)), "{name}");
+            remove_item_files(&item(name));
+            assert!(outside.exists(), "{name} removed a file outside the folder");
+        }
+        // The item's own file still goes.
+        let own = save_dir.join("file.zip");
+        std::fs::write(&own, "x").unwrap();
+        assert!(file_name_stays_inside(&item("file.zip")));
+        remove_item_files(&item("file.zip"));
+        assert!(!own.exists());
+        // So does its partial file.
+        let part = save_dir.join("next.zip.prismpart");
+        std::fs::write(&part, "x").unwrap();
+        remove_item_files(&item("next.zip"));
+        assert!(!part.exists());
     }
 }

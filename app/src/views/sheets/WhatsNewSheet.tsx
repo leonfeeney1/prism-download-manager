@@ -2,65 +2,139 @@ import { useEffect } from "react";
 import { BrandTile } from "../../components/LogoMark";
 import { Icon, type IconName } from "../../design/icons";
 import { patchSettings } from "../../lib/actions";
-import { t, tk } from "../../lib/i18n";
+import { getLanguage, t, tk } from "../../lib/i18n";
 import { openUrl, REPO_URL } from "../../lib/links";
-import { openTools } from "../../lib/tools";
+import { openSend, openTools } from "../../lib/tools";
 import { useApp } from "../../lib/store";
 import { useUi } from "../../lib/ui";
 import { versionNewer } from "../../lib/version";
 import { BrowserConnect, useExtensionStatus } from "../BrowserConnect";
 
-type Change = { icon: IconName; title: string; body: string; credit?: string; action?: "sounds" | "language" | "appearance" | "tools" };
+type Change = {
+  since: string;
+  icon: IconName;
+  title: string;
+  body: string;
+  credit?: string;
+  action?: "sounds" | "language" | "appearance" | "tools" | "statistics" | "automation" | "send" | "guide" | "downloads";
+  /** Shown only in this UI language. */
+  lang?: string;
+};
 
 /**
  * What this version brings (shown once after an update, and from About Prism), then what the
  * version before brought, for people updating from older ones. Titles and bodies are translated
- * where they're shown; `credit` is the contributor's handle.
+ * where they're shown; `since` is the version that brought it; `credit` is the contributor's handle.
  */
 const CHANGES: Change[] = [
   {
-    icon: "convert",
-    title: tk("Convert and make smaller"),
-    body: tk("Tools in the sidebar, in a finished download's menu and in the “Download complete” window: turn pictures, music and videos into another format, or make them small enough for Discord, e-mail or WhatsApp."),
-    action: "tools",
+    since: "1.4.1",
+    icon: "bolt",
+    title: tk("Faster from slow-starting servers"),
+    body: tk("Downloads from Real-Debrid and similar hosts speed up as they go, instead of staying slow."),
+    credit: "moey88",
   },
   {
-    icon: "video",
-    title: tk("Just a part of a video"),
-    body: tk("Pick a quality with the Download button next to a video, or open the “Download video” window in Prism, and choose “Only a part”: where it starts and ends, or a chapter. Prism downloads only that part."),
+    since: "1.4.1",
+    icon: "maximize",
+    title: tk("Windows that stand out"),
+    body: tk("They have an edge and a shadow, and they grow with Windows' own text size, so nothing is cut off."),
   },
   {
+    since: "1.4.1",
+    icon: "check",
+    title: tk("Nothing lost when Prism closes"),
+    body: tk("Running downloads are saved also when you log out, shut down or the system closes Prism."),
+  },
+  {
+    since: "1.4.1",
+    icon: "star",
+    title: tk("Prism on Discord"),
+    body: tk("Questions, ideas and news. The link is below About Prism in Settings."),
+  },
+  // 1.4.0
+  {
+    since: "1.4.0",
+    icon: "send",
+    title: tk("Prism Send (beta)"),
+    body: tk("Send files, folders and text to phones and computers on the same Wi-Fi, straight from your downloads. Send faster with Prism."),
+    action: "send",
+  },
+  {
+    since: "1.4.0",
+    icon: "settings",
+    title: tk("Setup guide"),
+    body: tk("Settings › General walks you through the look, the layout, downloads and windows, and saves it all at the end."),
+    action: "guide",
+  },
+  {
+    since: "1.4.0",
     icon: "file-archive",
-    title: tk("What's inside a ZIP"),
-    body: tk("The “Download file” window shows the files in a ZIP before you download it, and can download just one of them."),
+    title: tk("Archives unpack themselves"),
+    body: tk("ZIP, 7z, RAR and tar files can be extracted when they finish, with your saved passwords."),
+    action: "downloads",
   },
   {
-    icon: "status-completed",
-    title: tk("Finished means finished"),
-    body: tk("A download that finished while the window was open sometimes still looked like it was downloading."),
-    credit: "nckrkllkc",
+    since: "1.4.0",
+    icon: "open-file",
+    title: tk("Open files when they finish"),
+    body: tk("Tick it in the download window, or turn it on for types like PDF in Settings › Downloads."),
+  },
+  {
+    since: "1.4.0",
+    icon: "bolt",
+    title: tk("Lightweight mode"),
+    body: tk("For older graphics cards and slow PCs: no glass, shadows or animations. Download windows also draw less while they download."),
+    action: "appearance",
+  },
+  {
+    since: "1.4.0",
+    icon: "puzzle",
+    title: tk("Browser extension 1.4.0"),
+    body: tk("Magnet links, hold a key to send a download to Prism, a video button you can move, Kick and Douyin, and no double downloads in Firefox."),
+    credit: "limburatorul, EbiDevSharp, JlassiRafet, tousifnehal",
+  },
+  {
+    since: "1.4.0",
+    icon: "move",
+    title: tk("Drag to move"),
+    body: tk("A finished file dragged into a folder can be moved as well as copied, and Prism follows it."),
+  },
+  {
+    since: "1.4.0",
+    icon: "stats",
+    title: tk("Leave sites out of the statistics"),
+    body: tk("Statistics can skip the sites you list."),
+    credit: "abid112",
+    action: "statistics",
+  },
+  {
+    since: "1.4.0",
+    icon: "bell",
+    title: tk("Announcements"),
+    body: tk("Now and then, news from Prism's authors, like a new community. Settings › General turns them off."),
+  },
+  {
+    since: "1.4.0",
+    icon: "globe",
+    title: tk("Armenian"),
+    body: tk("Prism speaks Armenian."),
+    action: "language",
   },
 ];
 
-/** The previous version's changes, shown below the new ones. */
-const PREVIOUS = { version: "1.1.8", changes: [
-  {
-    icon: "batch",
-    title: tk("Lists of links"),
-    body: tk("A pasted list of links opens one Download links window again, not a second one that froze and couldn't be closed."),
-  },
-  {
-    icon: "monitor",
-    title: tk("Prism on Linux"),
-    body: tk("On KDE Plasma, a window brought back from the taskbar no longer stays empty, and Prism gives memory back after long downloads."),
-  },
-  {
-    icon: "eye",
-    title: tk("Dock icon on the Mac"),
-    body: tk("Prism can hide its Dock icon while it waits in the menu bar: Settings › General."),
-    credit: "mehdiillala",
-  },
-] satisfies Change[] };
+/** An update from `seen` brings something listed here (a release of fixes alone opens nothing). */
+export function bringsNews(seen: string): boolean {
+  return shown().some((c) => versionNewer(c.since, seen));
+}
+
+/** The changes for the UI language (some concern only one). */
+function shown(): Change[] {
+  return CHANGES.filter((c) => !c.lang || c.lang === getLanguage());
+}
+
+/** Where every version's changes are listed. */
+const RELEASES_URL = `${REPO_URL}/releases`;
 
 /**
  * "What's new" after an update: the browser extension from the Chrome Web Store first (one
@@ -76,7 +150,7 @@ export function WhatsNewSheet() {
         <BrandTile size={52} />
         <div>
           <h2>{t("Prism {version} is here", { version })}</h2>
-          <p className="text-secondary">{t("Convert and make smaller, just a part of a video, and a look inside ZIP files.")}</p>
+          <p className="text-secondary">{t("Faster downloads from slow-starting servers, windows that stand out and a way to our Discord.")}</p>
         </div>
       </header>
 
@@ -104,9 +178,13 @@ export function WhatsNewSheet() {
         )}
       </section>
 
-      <ChangeList changes={CHANGES} />
-      <h3 className="whatsnew__older t-small text-tertiary">{t("New in Prism {version}", { version: PREVIOUS.version })}</h3>
-      <ChangeList changes={PREVIOUS.changes} />
+      <ChangeList changes={shown()} />
+      <p className="whatsnew__older t-small text-secondary">
+        {t("Every change, version by version:")}{" "}
+        <button type="button" className="linkbtn" onClick={() => void openUrl(RELEASES_URL)}>
+          {t("Release notes")}
+        </button>
+      </p>
       <p className="whatsnew__star t-small text-secondary">
         <Icon name="star" size={14} className="text-accent" />
         <span>
@@ -144,9 +222,34 @@ function ChangeList({ changes }: { changes: Change[] }) {
                   {t("Try it")}
                 </button>
               )}
+              {c.action === "automation" && (
+                <button type="button" className="linkbtn" onClick={() => openSheet({ kind: "settings", section: "automation" })}>
+                  {t("Set it up")}
+                </button>
+              )}
+              {c.action === "statistics" && (
+                <button type="button" className="linkbtn" onClick={() => openSheet({ kind: "settings", section: "statistics" })}>
+                  {t("Take a look")}
+                </button>
+              )}
               {c.action === "tools" && (
                 <button type="button" className="linkbtn" onClick={() => openTools({ tab: "convert", paths: [] })}>
                   {t("Try it")}
+                </button>
+              )}
+              {c.action === "send" && (
+                <button type="button" className="linkbtn" onClick={() => openSend()}>
+                  {t("Try it")}
+                </button>
+              )}
+              {c.action === "guide" && (
+                <button type="button" className="linkbtn" onClick={() => openSheet({ kind: "guide" })}>
+                  {t("Start the guide")}
+                </button>
+              )}
+              {c.action === "downloads" && (
+                <button type="button" className="linkbtn" onClick={() => openSheet({ kind: "settings", section: "downloads" })}>
+                  {t("Turn it on")}
                 </button>
               )}
               {c.action === "language" && (
@@ -173,7 +276,7 @@ export function useWhatsNew() {
   const onboarded = useApp((s) => s.settings?.onboardingDone);
   useEffect(() => {
     if (!version || seen === undefined || onboarded === undefined || seen === version) return;
-    if (!onboarded || (seen && !versionNewer(version, seen))) {
+    if (!onboarded || (seen && (!versionNewer(version, seen) || !bringsNews(seen)))) {
       void patchSettings({ lastSeenVersion: version });
       return;
     }

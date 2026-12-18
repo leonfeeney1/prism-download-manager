@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect } from "react";
 import { Icon } from "../design/icons";
 import { inTauri } from "../lib/api";
+import { demoHost } from "../lib/demoHost";
 import { t } from "../lib/i18n";
 import { win } from "../lib/win";
 
@@ -14,6 +15,7 @@ export const WINDOW_SIZES: Record<string, [number, number]> = {
   torrent: [680, 600],
   model: [760, 680],
   tools: [640, 600],
+  send: [920, 660],
   addurl: [600, 300],
   mini: [360, 220],
   dropzone: [112, 112],
@@ -64,7 +66,7 @@ export function WindowFrame({ kind, title, icon, actions, onClose, minimizable, 
   const frame = (
     <div className={`wframe glass-strong ${className ?? ""}`}>
       {!bare && (
-        <header className="wtitle" data-tauri-drag-region>
+        <header className={actions ? "wtitle wtitle--actions" : "wtitle"} data-tauri-drag-region>
           {icon}
           <span className="wtitle__text" data-tauri-drag-region>
             {title}
@@ -86,7 +88,8 @@ export function WindowFrame({ kind, title, icon, actions, onClose, minimizable, 
     </div>
   );
 
-  if (inTauri) return frame;
+  // In the app and on the website's live demo, the window is the frame; elsewhere (dev preview) it sits on a pretend desktop.
+  if (inTauri || demoHost()) return frame;
   const [w, h] = WINDOW_SIZES[kind];
   return (
     <div className="preview-desktop">

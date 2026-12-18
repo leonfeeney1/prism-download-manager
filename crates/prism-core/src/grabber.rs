@@ -135,22 +135,6 @@ impl CancelFlag {
     }
 }
 
-fn registrable_domain(host: &str) -> String {
-    // Good-enough heuristic without a public-suffix list: keep the last two labels,
-    // or three for common second-level ccTLD suffixes like co.uk / com.au.
-    let labels: Vec<&str> = host.split('.').collect();
-    let keep = if labels.len() >= 3
-        && matches!(
-            labels[labels.len() - 2],
-            "co" | "com" | "org" | "net" | "ac" | "gov"
-        ) {
-        3
-    } else {
-        2
-    };
-    labels[labels.len().saturating_sub(keep)..].join(".")
-}
-
 fn in_scope(scope: Scope, start: &Url, candidate: &Url) -> bool {
     let (Some(a), Some(b)) = (start.host_str(), candidate.host_str()) else {
         return false;
@@ -158,12 +142,20 @@ fn in_scope(scope: Scope, start: &Url, candidate: &Url) -> bool {
     match scope {
         Scope::Any => true,
         Scope::SameHost => a.eq_ignore_ascii_case(b),
-        Scope::SameDomain => registrable_domain(a).eq_ignore_ascii_case(&registrable_domain(b)),
+        Scope::SameDomain => prism_engine::site::same_site(start, candidate),
         Scope::SubPath => {
             let dir = &start.path()[..start.path().rfind('/').map(|i| i + 1).unwrap_or(0)];
             a.eq_ignore_ascii_case(b) && candidate.path().starts_with(dir)
         }
     }
+}
+
+/// Whether the configured cookies and HTTP basic-auth may be sent to `url`: the start site's own
+/// domain only, like a `Domain=.example.com` cookie in a browser. An IP or a bare name has no
+/// domain, so nothing else shares it; a shared host's tenants (`a.github.io`, `b.github.io`) are
+/// not one site; and from an https start they never go to plain http (GHSA-p4jr-mgjh-7vfr).
+pub(crate) fn credentials_allowed(start: &Url, url: &Url) -> bool {
+    prism_engine::site::cookies_may_go(start, url)
 }
 
 fn extension(url: &Url) -> String {
@@ -352,12 +344,15 @@ pub async fn crawl(
         // Fetch a batch of pages concurrently, then process their links in order.
         let batch: Vec<(Url, u32)> = (0..concurrency).filter_map(|_| queue.pop_front()).collect();
         let fetches = batch.into_iter().map(|(url, depth)| {
+            let with_credentials = credentials_allowed(&start, &url);
             let mut req = client.get(url.clone());
-            if !config.cookies.is_empty() {
-                req = req.header(reqwest::header::COOKIE, &config.cookies);
-            }
-            if let Some(l) = auth {
-                req = req.basic_auth(&l.username, Some(&l.password));
+            if with_credentials {
+                if !config.cookies.is_empty() {
+                    req = req.header(reqwest::header::COOKIE, &config.cookies);
+                }
+                if let Some(l) = auth {
+                    req = req.basic_auth(&l.username, Some(&l.password));
+                }
             }
             async move {
                 let result = async {
@@ -381,7 +376,28 @@ pub async fn crawl(
         });
         for (url, depth, result) in futures_util::future::join_all(fetches).await {
             pages += 1;
+            // The client follows redirects on its own, and a link that passed the rules can
+            // redirect anywhere: where it ended up must pass them too (GHSA-p4jr-mgjh-7vfr). The
+            // start page is the user's own pick, so its redirect (to https, to www.) is followed
+            // as before. (Without a redirect the link's own check holds.)
+            let page_escaped =
+                |u: &Url| depth > 0 && (excluded(u) || !in_scope(config.scope, &start, u));
+            // A file's address is held to the file rules. Not to its extension: a download
+            // script's target (a CDN's signed link) often has none.
+            let file_escaped = |u: &Url| {
+                depth > 0
+                    && (excluded(u)
+                        || (!config.files_any_host && !in_scope(config.scope, &start, u)))
+            };
             match result {
+                Ok((final_url, Some(_), _)) if page_escaped(&final_url) => {
+                    send(GrabberEvent::PageVisited {
+                        url: url.to_string(),
+                        depth,
+                        pages,
+                        queued: queue.len() as u32,
+                    });
+                }
                 Ok((final_url, Some(html), _)) => {
                     let (links, embedded) =
                         extract_links(&final_url, &html, config.include_embedded);
@@ -428,7 +444,7 @@ pub async fn crawl(
                 }
                 Ok((final_url, None, ctype)) => {
                     // A "page" link turned out to be a file (e.g. download.php?id=1).
-                    if seen_files.insert(final_url.to_string()) {
+                    if !file_escaped(&final_url) && seen_files.insert(final_url.to_string()) {
                         files += 1;
                         send(GrabberEvent::FileFound {
                             file: FoundFile {
@@ -458,7 +474,14 @@ pub async fn crawl(
 }
 
 /// Fill in sizes/MIME types of found files with HEAD requests (bounded concurrency).
-pub async fn fetch_sizes(files: Vec<FoundFile>, user_agent: &str, cookies: &str) -> Vec<FoundFile> {
+///
+/// `start` scopes the cookie: files on other hosts (`files_any_host`) get a plain HEAD.
+pub async fn fetch_sizes(
+    files: Vec<FoundFile>,
+    user_agent: &str,
+    cookies: &str,
+    start: Option<&Url>,
+) -> Vec<FoundFile> {
     let ua = if user_agent.is_empty() {
         crate::DEFAULT_USER_AGENT
     } else {
@@ -475,11 +498,17 @@ pub async fn fetch_sizes(files: Vec<FoundFile>, user_agent: &str, cookies: &str)
     futures_util::stream::iter(files.into_iter().map(|mut f| {
         let client = client.clone();
         let cookies = cookies.to_string();
+        let start = start.cloned();
         async move {
             let mut req = client
                 .head(&f.url)
                 .header(reqwest::header::REFERER, &f.referer);
-            if !cookies.is_empty() {
+            let file_url = Url::parse(&f.url).ok();
+            let with_credentials = match (&start, &file_url) {
+                (Some(s), Some(u)) => credentials_allowed(s, u),
+                _ => false,
+            };
+            if with_credentials && !cookies.is_empty() {
                 req = req.header(reqwest::header::COOKIE, cookies);
             }
             if let Ok(resp) = req.send().await {
@@ -560,5 +589,259 @@ mod tests {
         }
         // Depth 1: start page (0) and p2 (1) are crawled, p3 is not.
         assert_eq!(found, vec!["f1.zip", "f2.zip"]);
+    }
+
+    #[test]
+    fn credentials_stay_with_the_start_site() {
+        let start = Url::parse("https://www.example.com/docs/").unwrap();
+        let same = Url::parse("https://www.example.com/secret.zip").unwrap();
+        let sub = Url::parse("https://files.example.com/secret.zip").unwrap();
+        let other = Url::parse("https://cdn.unrelated.net/secret.zip").unwrap();
+        let lookalike = Url::parse("https://example.com.evil.net/x").unwrap();
+        assert!(credentials_allowed(&start, &same));
+        assert!(credentials_allowed(&start, &sub));
+        assert!(!credentials_allowed(&start, &other));
+        assert!(!credentials_allowed(&start, &lookalike));
+    }
+
+    #[test]
+    fn credentials_reject_multi_tenant_suffixes_and_scheme_downgrades() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let start = u("https://www.example.com/docs/");
+        assert!(!credentials_allowed(
+            &u("https://victim.github.io/a"),
+            &u("https://attacker.github.io/b")
+        ));
+        assert!(!credentials_allowed(
+            &u("https://a.edu.au/x"),
+            &u("https://b.edu.au/x")
+        ));
+        assert!(!credentials_allowed(
+            &u("https://bbc.co.uk/x"),
+            &u("https://evil.co.uk/x")
+        ));
+        assert!(!credentials_allowed(
+            &start,
+            &u("http://files.example.com/secret.zip")
+        ));
+        assert!(!credentials_allowed(
+            &start,
+            &u("http://www.example.com/secret.zip")
+        ));
+        // The site's own hosts still get them: the parent domain, a sibling, a country's
+        // second level, another port, and an http start's https pages.
+        for (a, b) in [
+            ("https://sub.example.com/", "https://example.com/a.zip"),
+            ("https://example.com/", "https://files.example.com/a.zip"),
+            (
+                "https://www.example.co.uk/",
+                "https://files.example.co.uk/a.zip",
+            ),
+            (
+                "https://victim.github.io/",
+                "https://victim.github.io/a.zip",
+            ),
+            (
+                "https://www.example.com/",
+                "https://www.example.com:8443/a.zip",
+            ),
+            ("http://www.example.com/", "https://files.example.com/a.zip"),
+        ] {
+            assert!(credentials_allowed(&u(a), &u(b)), "{a} {b}");
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_are_held_to_the_scope() {
+        use axum::{Router, response::Html, response::Redirect, routing::get};
+        // Another host: the same server reached as `localhost`, which is not `127.0.0.1`.
+        let other = Router::new()
+            .route(
+                "/evil.exe",
+                get(|| async { ([("content-type", "application/octet-stream")], "exe") }),
+            )
+            .route(
+                "/page.html",
+                get(|| async { Html(r#"<a href="/b.zip">b</a>"#) }),
+            );
+        let l_out = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let out = l_out.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l_out, other).await.unwrap() });
+
+        let evil = format!("http://localhost:{out}/evil.exe");
+        let away = format!("http://localhost:{out}/page.html");
+        let site = Router::new()
+            // The start address redirects (to https, to www.): followed as before.
+            .route("/start", get(|| async { Redirect::temporary("/") }))
+            .route(
+                "/",
+                get(|| async {
+                    Html(r#"<a href="/go">go</a><a href="/away">away</a><a href="/dl">dl</a>"#)
+                }),
+            )
+            .route(
+                "/go",
+                get(move || async move { Redirect::temporary(&evil) }),
+            )
+            .route(
+                "/away",
+                get(move || async move { Redirect::temporary(&away) }),
+            )
+            // A download script sending to a file without an extension on the same host.
+            .route(
+                "/dl",
+                get(|| async { Redirect::temporary("/files/abc123") }),
+            )
+            .route(
+                "/files/abc123",
+                get(|| async { ([("content-type", "application/octet-stream")], "file") }),
+            );
+        let l_in = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l_in.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l_in, site).await.unwrap() });
+
+        let found = |files_any_host: bool| async move {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cfg = GrabberConfig {
+                start_url: format!("http://{addr}/start"),
+                depth: 1,
+                scope: Scope::SameHost,
+                files_any_host,
+                fetch_sizes: false,
+                ..Default::default()
+            };
+            crawl(cfg, CancelFlag::default(), tx).await;
+            let mut found = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let GrabberEvent::FileFound { file } = ev {
+                    found.push(file.url);
+                }
+            }
+            found.sort();
+            found
+        };
+        let own_file = format!("http://{addr}/files/abc123");
+        // Files only on the site's host: the redirect to another host's file is not one.
+        assert_eq!(found(false).await, vec![own_file.clone()]);
+        // Files on any host: that file is fine, but the page that redirected off the site is
+        // not crawled, so its b.zip is not found.
+        assert_eq!(
+            found(true).await,
+            vec![own_file, format!("http://localhost:{out}/evil.exe")]
+        );
+    }
+
+    #[test]
+    fn credentials_never_cross_a_bare_host_or_an_ip() {
+        let ip = Url::parse("http://127.0.0.1:8080/a").unwrap();
+        let other_ip = Url::parse("http://10.0.0.5:8080/a").unwrap();
+        let name = Url::parse("http://localhost:8080/a").unwrap();
+        assert!(credentials_allowed(&ip, &ip));
+        assert!(!credentials_allowed(&ip, &other_ip));
+        assert!(!credentials_allowed(&ip, &name));
+        assert!(!credentials_allowed(&name, &ip));
+    }
+
+    /// `Cookie` header seen per path.
+    type Seen = Arc<std::sync::Mutex<std::collections::HashMap<String, Option<String>>>>;
+
+    /// Records the `Cookie` header of every request; serves `home` on `/`.
+    async fn cookie_recorder(home: impl FnOnce(u16) -> String) -> (u16, Seen) {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, Uri};
+        use axum::response::Html;
+        async fn handle(
+            State((seen, home)): State<(Seen, String)>,
+            uri: Uri,
+            headers: HeaderMap,
+        ) -> Html<String> {
+            seen.lock().unwrap().insert(
+                uri.path().to_string(),
+                headers
+                    .get(reqwest::header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from),
+            );
+            Html(if uri.path() == "/" {
+                home
+            } else {
+                "<html>leaf</html>".to_string()
+            })
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let app = axum::Router::new()
+            .fallback(handle)
+            .with_state((seen.clone(), home(port)));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn crawl_sends_cookies_only_to_the_start_host() {
+        let (port, seen) = cookie_recorder(|port| {
+            format!(
+                r#"<a href="/same.html">same</a><a href="http://localhost:{port}/other.html">other</a>"#
+            )
+        })
+        .await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cfg = GrabberConfig {
+            start_url: format!("http://127.0.0.1:{port}/"),
+            depth: 1,
+            scope: Scope::Any,
+            cookies: "session=SECRET".into(),
+            fetch_sizes: false,
+            ..Default::default()
+        };
+        crawl(cfg, CancelFlag::default(), tx).await;
+        drop(rx);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.get("/").and_then(|c| c.as_deref()),
+            Some("session=SECRET")
+        );
+        assert_eq!(
+            seen.get("/same.html").and_then(|c| c.as_deref()),
+            Some("session=SECRET")
+        );
+        assert!(
+            seen.contains_key("/other.html"),
+            "the third-party host must have been crawled"
+        );
+        assert_eq!(seen.get("/other.html").and_then(|c| c.as_deref()), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_sizes_sends_the_cookie_only_to_the_start_host() {
+        let (port, seen) = cookie_recorder(|_| String::new()).await;
+        let start = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let file = |host: &str, name: &str| FoundFile {
+            url: format!("http://{host}:{port}/{name}"),
+            file_name: name.into(),
+            size: None,
+            mime: None,
+            referer: format!("http://127.0.0.1:{port}/"),
+            depth: 0,
+        };
+        let out = fetch_sizes(
+            vec![file("127.0.0.1", "own.zip"), file("localhost", "third.zip")],
+            "",
+            "session=SECRET",
+            Some(&start),
+        )
+        .await;
+        assert_eq!(out.len(), 2);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.get("/own.zip").and_then(|c| c.as_deref()),
+            Some("session=SECRET")
+        );
+        assert!(
+            seen.contains_key("/third.zip"),
+            "the third-party host must have been reached"
+        );
+        assert_eq!(seen.get("/third.zip").and_then(|c| c.as_deref()), None);
     }
 }

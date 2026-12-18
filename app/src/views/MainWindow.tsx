@@ -4,12 +4,13 @@ import { handleDrop } from "../lib/drop";
 import { win } from "../lib/win";
 import { Icon } from "../design/icons";
 import { actions } from "../lib/actions";
-import { api } from "../lib/api";
+import { api, onAppEvent } from "../lib/api";
 import { t } from "../lib/i18n";
 import { useApp } from "../lib/store";
 import { attempt, toast, useUi } from "../lib/ui";
 import { BottomPane } from "./BottomPane";
 import { useWhatsNew } from "./sheets/WhatsNewSheet";
+import { useAnnouncements } from "./sheets/AnnouncementSheet";
 import { ConnectBanner } from "./BrowserConnect";
 import { Dialogs } from "./dialogs/Dialogs";
 import { DownloadTable } from "./DownloadTable";
@@ -22,6 +23,7 @@ import { TitleRow } from "./TitleRow";
 import { UpdateBanner } from "./UpdateBanner";
 import { Toolbar } from "./Toolbar";
 import { listIds } from "./useListing";
+import { IS_MAC, shortcutKey } from "../lib/platform";
 
 const isTyping = (target: EventTarget | null) => {
   const el = target as HTMLElement | null;
@@ -35,6 +37,7 @@ export function MainWindow() {
   // Settings › Appearance › "Compact view": just the list (no sidebar, details pane or tips).
   const compact = useApp((s) => s.settings?.appearance.compactView ?? false);
   const detailsOpen = bottomOpen && !compact;
+  const rail = useUi((s) => s.sidebarCollapsed);
 
   useEffect(() => {
     // Shown after the first paint, unless Prism started in the background (autostart) or
@@ -59,7 +62,6 @@ export function MainWindow() {
   // Square corners while maximized / fullscreen, rounded otherwise (see shell.css).
   useEffect(() => {
     const root = document.documentElement;
-    root.dataset.os = /Mac/i.test(navigator.userAgent) ? "mac" : /Windows/i.test(navigator.userAgent) ? "windows" : "linux";
     const sync = () => void win.isMaximized().then((m) => root.toggleAttribute("data-maximized", m));
     sync();
     let off: (() => void) | undefined;
@@ -69,7 +71,9 @@ export function MainWindow() {
 
   useGlobalShortcuts();
   useCoreNotifications();
+  useMissingFiles();
   useWhatsNew();
+  useAnnouncements();
 
   // ---- drag & drop of links / .torrent files anywhere on the window -------------------
   const onDragOver = (e: React.DragEvent) => {
@@ -90,7 +94,7 @@ export function MainWindow() {
   };
 
   return (
-    <div className={compact ? "win canvas win--compact" : "win canvas"} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+    <div className={compact ? "win canvas win--compact" : rail ? "win canvas win--rail" : "win canvas"} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
       {!compact && <Sidebar />}
       <main className="sheet" style={{ ["--bottom-h" as string]: detailsOpen ? `${bottomHeight}px` : "0px" }}>
         <Toolbar />
@@ -124,13 +128,40 @@ export function MainWindow() {
   );
 }
 
+/** Marks finished downloads whose file was moved or deleted outside Prism (#225): checked soon
+ * after opening, when the window comes back to the front, and every minute while it's shown;
+ * and at once when files dragged out of Prism were moved by the drop (#355). */
+function useMissingFiles() {
+  useEffect(() => {
+    let last = 0;
+    const check = () => {
+      if (Date.now() - last < 5000) return;
+      last = Date.now();
+      void useApp.getState().refreshMissing();
+    };
+    const first = window.setTimeout(check, 1500);
+    const every = window.setInterval(() => document.visibilityState === "visible" && check(), 60_000);
+    window.addEventListener("focus", check);
+    let off: (() => void) | undefined;
+    let gone = false;
+    void onAppEvent("files-moved", () => void useApp.getState().refreshMissing()).then((u) => (gone ? u() : (off = u)));
+    return () => {
+      gone = true;
+      off?.();
+      window.clearTimeout(first);
+      window.clearInterval(every);
+      window.removeEventListener("focus", check);
+    };
+  }, []);
+}
+
 function useGlobalShortcuts() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const ui = useUi.getState();
       if (ui.sheet || ui.dialog || ui.menu || document.querySelector(".modal-scrim")) return;
       const ctrl = e.ctrlKey || e.metaKey;
-      const k = e.key.toLowerCase();
+      const k = shortcutKey(e);
       const sel = useApp.getState().selection;
       let handled = true;
       if (ctrl && e.shiftKey && k === "m") actions.toggleMini();
@@ -142,6 +173,10 @@ function useGlobalShortcuts() {
       else if (isTyping(e.target)) handled = false;
       else if (ctrl && k === "a") useApp.getState().select(listIds(useApp.getState(), ui.filter));
       else if (e.key === "Delete" && sel.length) actions.requestDelete(sel, e.shiftKey);
+      // A Mac keyboard has no Delete or F2 key: ⌘⌫ deletes (like Move to Trash in Finder) and ⌘I
+      // opens the properties (like Get Info).
+      else if (IS_MAC && e.metaKey && e.key === "Backspace" && sel.length) actions.requestDelete(sel, e.shiftKey);
+      else if (IS_MAC && e.metaKey && k === "i" && sel.length) ui.openDialog({ kind: "properties", id: sel[sel.length - 1] });
       else handled = false;
       if (handled) e.preventDefault();
     };

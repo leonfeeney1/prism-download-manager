@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::ffmpeg::{AudioConversion, Cut, Metadata, PostInput, PostProcess, SponsorBlockRequest};
 use crate::model::{
     AudioFormat, Choice, ChoiceKind, Container, Format, OutputOptions, RequestContext,
-    SponsorBlockMode, SubtitleTrack, VideoInfo,
+    SponsorBlockMode, SubtitleFiles, SubtitleTrack, VideoInfo,
 };
 use crate::progress::{DL_TEMPLATE, FILE_PRINT, PP_TEMPLATE};
 use crate::section::Section;
@@ -167,22 +167,6 @@ pub fn cookie_header_from_ytdlp(s: &str) -> Option<String> {
     (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
-fn host(u: &str) -> Option<String> {
-    url::Url::parse(u)
-        .ok()?
-        .host_str()
-        .map(|h| h.to_ascii_lowercase())
-}
-
-/// Same "site" (last two labels) — decides whether page cookies may be sent to a stream URL.
-pub(crate) fn same_site(a: &str, b: &str) -> bool {
-    let tail = |h: &str| h.rsplit('.').take(2).collect::<Vec<_>>().join(".");
-    match (host(a), host(b)) {
-        (Some(x), Some(y)) => tail(&x) == tail(&y),
-        _ => false,
-    }
-}
-
 fn has_header(h: &[(String, String)], name: &str) -> bool {
     h.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
 }
@@ -200,13 +184,10 @@ pub(crate) fn stream_headers(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     if !has_header(&h, "Cookie") {
+        // yt-dlp's own cookies for the format, else the page's when the stream is on its site.
         let cookie = format_cookies
             .and_then(cookie_header_from_ytdlp)
-            .or_else(|| {
-                ctx.cookies
-                    .clone()
-                    .filter(|_| same_site(url, &info.webpage_url))
-            });
+            .or_else(|| crate::probe::page_cookies_for(ctx, &info.webpage_url, url));
         if let Some(c) = cookie {
             h.push(("Cookie".into(), c));
         }
@@ -660,6 +641,7 @@ fn plan_accelerated(
         embed_thumbnail: opts.embed_thumbnail,
         embed_chapters: whole && opts.embed_chapters,
         write_subtitles: whole && opts.write_subtitles && !audio_only,
+        subtitle_format: opts.subtitle_format,
         write_thumbnail: opts.write_thumbnail,
         sponsorblock,
         duration: section.map(|s| s.length()).or(info.duration),
@@ -744,11 +726,10 @@ pub fn plan_ytdlp(
     let section = part(info, opts);
     if let Some(s) = section {
         push(&mut a, &["--download-sections", &s.ytdlp_arg()]);
-        // A video is cut on the exact frame (ffmpeg encodes the part again). Audio frames last a
-        // few milliseconds, so copying them is exact already and the MP3 is encoded only once.
-        if !audio_only {
-            a.push("--force-keyframes-at-cuts".into());
-        }
+        // The part is copied, not encoded again (#135): re-encoding it to cut on the exact frame
+        // kept every core busy for the whole download. A video part now starts on the keyframe
+        // at or before its start (Twitch: up to 2 s early); the end and the audio stay exact.
+        // (The accelerated path still cuts on the exact frame: see ffmpeg.rs.)
         // ffmpeg fetches the part and yt-dlp reports nothing until it's done: ffmpeg's own
         // progress (stdout) is what the list shows.
         push(&mut a, &["--downloader-args", PART_PROGRESS_ARGS]);
@@ -775,6 +756,13 @@ pub fn plan_ytdlp(
         }
         if opts.embed_subtitles {
             a.push("--embed-subs".into());
+        }
+        // Saved files as SubRip. Not when they also go into a WebM, which takes only WebVTT.
+        if opts.write_subtitles
+            && opts.subtitle_format == SubtitleFiles::Srt
+            && !(opts.embed_subtitles && choice.container == Container::Webm)
+        {
+            push(&mut a, &["--convert-subs", "srt"]);
         }
     }
     let thumb_embeddable = !audio_only && choice.container != Container::Webm
@@ -840,6 +828,13 @@ pub fn plan_ytdlp(
     };
     push(&mut a, &["-o", tpl]);
 
+    // yt-dlp gets the page's cookies as cookies of the address it is given. When the page it
+    // read sent it on to another site's (an embedded player), that is not the page the cookies
+    // came from (GHSA-p4jr-mgjh-7vfr).
+    let mut context = ctx.clone();
+    if !info.webpage_url.is_empty() {
+        context.cookies = crate::probe::page_cookies_for(ctx, &info.webpage_url, &info.webpage_url);
+    }
     YtDlpJob {
         url: if info.webpage_url.is_empty() {
             info.id.clone()
@@ -848,7 +843,7 @@ pub fn plan_ytdlp(
         },
         args: a,
         output_dir: opts.output_dir.clone(),
-        context: ctx.clone(),
+        context,
         reason,
         section,
     }

@@ -235,7 +235,11 @@ impl Core {
             mode: StartMode::Now,
             context: None,
             one_at_a_time: false,
+            playlist_folder: None,
             section: None,
+            file_name: None,
+            conflict: None,
+            open_when_finished: None,
         };
         let count = if decision.entries.is_empty() {
             1

@@ -1,9 +1,10 @@
 //! The HTTP download job: probe (or validated resume request), destination setup, the
 //! segmented transfer, and the end of the job (finalize, pause, cancel, failure).
 
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -79,6 +80,9 @@ pub(crate) fn build_ctx(
         expect_file: req.expect_file,
         source_generation: Arc::new(AtomicU64::new(0)),
         window: req.window.filter(|(a, b)| b > a),
+        ignored_ranges: Default::default(),
+        may_restart_in_one_piece: Default::default(),
+        own_name: Default::default(),
     }))
 }
 
@@ -244,16 +248,97 @@ pub(crate) async fn run(
     mut cmd_rx: UnboundedReceiver<Command>,
 ) -> (Result<Completed, EngineError>, Option<ResumeState>) {
     let run_started = Instant::now();
-    let mut setup = match setup(&engine, &job, &req, resume).await {
-        Ok(s) => s,
-        Err(e) => return (Err(e), None),
-    };
+    // A new GET download of the whole file may start over in one piece once (#336).
+    let may_restart = resume.is_none() && req.method == HttpMethod::Get && req.window.is_none();
+    let mut resume = resume;
+    let mut one_piece: Option<PathBuf> = None;
+    loop {
+        let mut setup = match setup(&engine, &job, &req, resume.take(), one_piece.clone()).await {
+            Ok(s) => s,
+            Err(e) => return (Err(e), None),
+        };
+        if may_restart && one_piece.is_none() {
+            setup
+                .ctx
+                .may_restart_in_one_piece
+                .store(true, Ordering::Release);
+        }
+        let outcome = transfer_once(
+            &engine,
+            &job,
+            &req,
+            &mut setup,
+            &extra_limiters,
+            &mut cmd_rx,
+            one_piece.is_some(),
+        )
+        .await;
+        // The server sends this file only from its start: every connection after the first
+        // got the whole file instead of its part. Start over with one connection reading to
+        // the end, unless much was downloaded already (that stays, for a later resume).
+        if one_piece.is_none()
+            && setup.ctx.may_restart_in_one_piece.load(Ordering::Acquire)
+            && matches!(outcome, Err(EngineError::RangeNotSupported))
+            && job.stop_reason().is_none()
+            && setup.table.downloaded() <= ONE_PIECE_RESTART_MAX
+        {
+            tracing::info!(
+                "the server ignores ranges after the start: one connection, from the start"
+            );
+            job.emit(DownloadEvent::Restarted {
+                reason: "the server sends this file only in one piece; starting over with one connection"
+                    .into(),
+            });
+            setup.writer.discard().await;
+            let _ = std::fs::remove_file(&setup.prepared_paths.part);
+            one_piece = Some(setup.prepared_paths.final_path.clone());
+            continue;
+        }
+        let transferred = setup
+            .table
+            .downloaded()
+            .saturating_sub(setup.downloaded_before);
+        return end_job(
+            &job,
+            &setup.writer,
+            &setup.prepared_paths,
+            outcome,
+            &req,
+            transferred,
+            run_started,
+        )
+        .await;
+    }
+}
+
+/// At most this much is downloaded again when a server turns out to send a file only in one
+/// piece (#336); more stays for a later resume.
+const ONE_PIECE_RESTART_MAX: u64 = 64 * 1024 * 1024;
+
+/// One transfer with the connections `setup` prepared. `one_piece`: one connection reading to
+/// the end (#336).
+async fn transfer_once(
+    engine: &Arc<EngineInner>,
+    job: &Arc<JobShared>,
+    req: &DownloadRequest,
+    setup: &mut Setup,
+    extra_limiters: &[Arc<RateLimiter>],
+    cmd_rx: &mut UnboundedReceiver<Command>,
+    one_piece: bool,
+) -> Result<supervisor::Outcome, EngineError> {
     let cfg = engine.config();
     let mut limiters = vec![job.limiter.clone()];
-    limiters.extend(extra_limiters);
+    limiters.extend(extra_limiters.iter().cloned());
     limiters.push(engine.global.clone());
     let ranged = setup.ctx.validators().ranged;
-    let requested = if ranged {
+    // A link that expires within minutes refuses every connection opened later, so it gets the
+    // one a browser uses, reading to the end in one request (#199: itch.io's links last a minute;
+    // the extra connections were refused one by one and the download stopped at 15%).
+    let short_lived = super::expires_soon(&req.url) || one_piece;
+    if short_lived {
+        tracing::info!("short-lived signed link: one connection, one request");
+    }
+    let requested = if ranged && !short_lived {
         engine.connections(req.connections)
     } else {
         1
@@ -276,8 +361,8 @@ pub(crate) async fn run(
         max_request,
         read_timeout: cfg.read_timeout,
         max_retries: req.max_retries.unwrap_or(cfg.max_retries),
-        race: ranged,
-        few_requests: Default::default(),
+        race: ranged && !short_lived,
+        few_requests: AtomicBool::new(short_lived),
     });
     if ranged {
         spawn_mirror_validation(setup.ctx.clone(), job.clone());
@@ -291,29 +376,18 @@ pub(crate) async fn run(
     let factory = Arc::new(HttpFactory {
         ctx: setup.ctx.clone(),
     });
-    let downloaded_before = setup.table.downloaded();
-    let outcome = supervisor::supervise(
+    setup.downloaded_before = setup.table.downloaded();
+    supervisor::supervise(
         seg,
         factory,
         setup.first.take(),
-        &mut cmd_rx,
+        cmd_rx,
         Some(&changer),
         Params {
             requested,
             initial: usize::from(cfg.initial_connections),
             cap: usize::from(cfg.max_connections_cap),
         },
-    )
-    .await;
-    let transferred = setup.table.downloaded().saturating_sub(downloaded_before);
-    end_job(
-        &job,
-        &setup.writer,
-        &setup.prepared_paths,
-        outcome,
-        &req,
-        transferred,
-        run_started,
     )
     .await
 }
@@ -325,18 +399,24 @@ struct Setup {
     writer: Arc<Writer>,
     first: Option<(HttpFetcher, InitialStream<super::fetcher::HttpStream>)>,
     prepared_paths: Paths,
+    /// Bytes the table had when the transfer started.
+    downloaded_before: u64,
 }
 
+/// `one_piece`: the second start of a new download (#336), under the same name, as one request
+/// without a range.
 async fn setup(
     engine: &Arc<EngineInner>,
     job: &Arc<JobShared>,
     req: &DownloadRequest,
     resume: Option<ResumeState>,
+    one_piece: Option<PathBuf>,
 ) -> Result<Setup, EngineError> {
     let cfg = engine.config();
     let max_retries = req.max_retries.unwrap_or(cfg.max_retries);
+    let single = one_piece.is_some();
     // Decide whether the resume data is usable.
-    let mut fixed_path = None;
+    let mut fixed_path = one_piece;
     let resume = match resume {
         Some(r) if r.kind == ResumeKind::Http && r.resumable => match r.verify_against_disk() {
             Ok(()) => Some(r),
@@ -387,8 +467,18 @@ async fn setup(
             .await
         }
         None => {
-            let use_ranges = req.method == HttpMethod::Get;
-            let probe = with_retries!(job, max_retries, fetcher.probe(min_request, use_ranges))?;
+            let use_ranges = req.method == HttpMethod::Get && !single;
+            // A link that expires within minutes is read in one request from the start (#199).
+            let short_lived = super::expires_soon(&req.url) || single;
+            let first_chunk = (!short_lived).then_some(min_request);
+            let probe = with_retries!(job, max_retries, fetcher.probe(first_chunk, use_ranges))
+                .map_err(|e| match e {
+                    // Refused at once: it ran out before the download started.
+                    EngineError::Http { status: 403 | 410 } if short_lived => {
+                        EngineError::LinkExpired
+                    }
+                    e => e,
+                })?;
             let (total, ranged) = match probe.mode {
                 ProbeMode::Ranged { total } => (Some(total), true),
                 ProbeMode::Single { size } => (size, false),
@@ -398,6 +488,7 @@ async fn setup(
                 total,
                 etag: probe.info.etag.clone(),
                 ranged,
+                content_md5: probe.content_md5.clone(),
             });
             job.emit(DownloadEvent::Probed(probe.info.clone()));
             let prepared = transfer::prepare_destination(
@@ -447,6 +538,7 @@ async fn setup(
                     part: part_path,
                     final_path,
                 },
+                downloaded_before: 0,
             })
         }
     }
@@ -482,6 +574,7 @@ fn record_meta(
     m.total = total;
     m.etag = info.etag.clone();
     m.last_modified = info.last_modified.clone();
+    m.content_encoding = info.content_encoding.clone();
     m.resumable = ranged;
     m.part_path = Some(p.part_path.clone());
     m.final_path = Some(p.final_path.clone());
@@ -508,7 +601,10 @@ async fn setup_resume(
         total: Some(total),
         etag: state.etag.clone(),
         ranged: true,
+        content_md5: None,
     });
+    // The link served this file in an earlier run: a 403/410 now means it expired.
+    ctx.mark_probed();
     {
         let mut m = job.meta();
         m.url = state.url.clone();
@@ -516,6 +612,7 @@ async fn setup_resume(
         m.total = Some(total);
         m.etag = state.etag.clone();
         m.last_modified = state.last_modified.clone();
+        m.content_encoding = state.content_encoding.clone();
         m.resumable = true;
         m.part_path = Some(state.part_path.clone());
         m.final_path = Some(state.final_path.clone());
@@ -527,9 +624,10 @@ async fn setup_resume(
         total,
         engine.config().min_split_size,
     ));
-    // Free space for what is still missing (the file is sparse on Windows).
+    // Free space for what is still missing and not reserved yet (#207).
     if let Some(dir) = state.part_path.parent() {
-        storage::check_free_space(dir, table.remaining().unwrap_or(0))?;
+        let needed = storage::space_needed(&file, total, table.remaining().unwrap_or(0));
+        storage::check_free_space(dir, needed)?;
     }
     let if_range = strong_etag(state.etag.as_deref())
         .map(str::to_string)
@@ -583,6 +681,7 @@ async fn setup_resume(
             part: state.part_path,
             final_path: state.final_path,
         },
+        downloaded_before: 0,
     })
 }
 

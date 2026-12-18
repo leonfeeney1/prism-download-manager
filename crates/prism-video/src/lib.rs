@@ -23,6 +23,7 @@ pub mod probe;
 mod process;
 pub mod progress;
 pub mod section;
+mod site;
 pub mod sponsorblock;
 pub mod template;
 pub mod tools;
@@ -140,6 +141,19 @@ impl VideoService {
         tools::version_knows_js_runtimes(v.as_deref())
     }
 
+    /// A yt-dlp from the system that Prism installs its own copy in place of: one too old for
+    /// YouTube (#43), or one that doesn't run at all (#193: Arch's package, broken by a Python
+    /// update, crashed with "<no Python frame>"; Settings showed it as "unknown version", and
+    /// "Install / repair tools" left it in use). Prism's own copy is found first once it's there.
+    async fn system_ytdlp_unusable(&self, ytdlp: &Path) -> bool {
+        self.inner
+            .versions
+            .version(Tool::YtDlp, ytdlp)
+            .await
+            .is_none()
+            || !self.ytdlp_knows_js_runtimes(ytdlp).await
+    }
+
     /// Finds out the version of a yt-dlp that isn't Prism's own (Prism's is always current), so
     /// that an old one gets no `--js-runtimes` (see [`Self::tool_paths`]). Asked once per file.
     async fn learn_ytdlp_version(&self) {
@@ -151,13 +165,14 @@ impl VideoService {
 
     /// Whether [`Self::ensure_tools`] has something to install: yt-dlp or deno missing, or a
     /// yt-dlp from the system too old for YouTube (#43: a distribution's package without
-    /// `--js-runtimes`).
+    /// `--js-runtimes`) or one that doesn't run (#193), or an ffmpeg from the system that doesn't run (#45: yt-dlp then stopped
+    /// at the end of a video with "ffmpeg not found").
     pub async fn needs_tools(&self) -> bool {
         let o = self.options();
         let d = &self.inner.tools_dir;
         match tools::resolve(Tool::YtDlp, d, &o) {
             (None, ..) => return true,
-            (Some(p), ToolSource::System, _) if !self.ytdlp_knows_js_runtimes(&p).await => {
+            (Some(p), ToolSource::System, _) if self.system_ytdlp_unusable(&p).await => {
                 return true;
             }
             _ => {}
@@ -196,6 +211,21 @@ impl VideoService {
         }
     }
 
+    /// yt-dlp or Deno is missing (or the system's yt-dlp is too old): what reading a page's
+    /// formats needs. ffmpeg only comes in when a download is put together (#172).
+    pub async fn needs_probe_tools(&self) -> bool {
+        let o = self.options();
+        let d = &self.inner.tools_dir;
+        match tools::resolve(Tool::YtDlp, d, &o) {
+            (None, ..) => return true,
+            (Some(p), ToolSource::System, _) if self.system_ytdlp_unusable(&p).await => {
+                return true;
+            }
+            _ => {}
+        }
+        tools::resolve(Tool::Deno, d, &o).0.is_none()
+    }
+
     /// Download every missing tool (SHA-256 verified). A system ffmpeg is used
     /// when present (unless `prefer_system_ffmpeg` is false).
     pub async fn ensure_tools(
@@ -208,11 +238,11 @@ impl VideoService {
         let http = self.http()?;
         let mut errors = Vec::new();
 
-        // Prism's own yt-dlp when there is none, or when the system's is too old for YouTube
-        // (it then takes the system's place).
+        // Prism's own yt-dlp when there is none, or when the system's is too old for YouTube or
+        // doesn't run (#193). It then takes the system's place.
         let need_ytdlp = match tools::resolve(Tool::YtDlp, &d, &o) {
             (None, ..) => true,
-            (Some(p), ToolSource::System, _) => !self.ytdlp_knows_js_runtimes(&p).await,
+            (Some(p), ToolSource::System, _) => self.system_ytdlp_unusable(&p).await,
             _ => false,
         };
         if need_ytdlp && let Err(e) = tools::install_ytdlp(&http, &d, o.channel, &progress).await {
@@ -322,6 +352,7 @@ impl VideoService {
     /// `yt-dlp -J` the URL. Playlists/channels (or `list=` URLs with
     /// `ctx.want_playlist`) are listed flat.
     pub async fn probe(&self, url: &str, ctx: &RequestContext) -> Result<Probe> {
+        let url = &probe::extractor_url(url);
         match self.probe_opts(url, ctx).await {
             Err(e) => match without_page_cookies(url, ctx, &e) {
                 Some(clean) => self.probe_opts(url, &clean).await,
@@ -338,7 +369,7 @@ impl VideoService {
         let ytdlp = self.require(Tool::YtDlp)?;
         self.learn_ytdlp_version().await;
         let opts = self.options();
-        let mut args = probe::global_args(&self.tool_paths(), &opts);
+        let mut args = probe::global_args(&self.tool_paths(), &opts, "https://www.youtube.com/");
         args.extend([
             "-J".into(),
             "--no-warnings".into(),
@@ -400,6 +431,11 @@ impl VideoService {
         self.learn_ytdlp_version().await;
         let mut target = url.to_string();
         for _ in 0..2 {
+            // A redirect to another site's page doesn't take the page's cookies along.
+            let ctx = &RequestContext {
+                cookies: probe::page_cookies_for(ctx, url, &target),
+                ..ctx.clone()
+            };
             let cookie_file = probe::write_cookie_file(&target, ctx)?;
             let args = self.build_args(
                 &target,
@@ -427,7 +463,7 @@ impl VideoService {
         tail: Vec<String>,
         o: &VideoOptions,
     ) -> Vec<String> {
-        let mut a = probe::global_args(&self.tool_paths(), o);
+        let mut a = probe::global_args(&self.tool_paths(), o, url);
         a.extend(probe::context_args(url, ctx, o, cookie_file));
         a.extend(tail);
         a
@@ -437,7 +473,8 @@ impl VideoService {
 
     /// Recompute picker choices for another container.
     pub fn choices(&self, info: &VideoInfo, container: Container) -> Vec<Choice> {
-        choices::compute_choices(info, container)
+        let prefer = choices::VideoCodec::preferred(self.options().preferred_codec.as_deref());
+        choices::compute_choices_preferring(info, container, prefer)
     }
 
     /// Accelerated plan when every needed format is a plain HTTP file, else a yt-dlp job.
@@ -489,7 +526,7 @@ impl VideoService {
         cookie_file: Option<&Path>,
         o: &VideoOptions,
     ) -> Vec<String> {
-        let mut a = probe::global_args(&self.tool_paths(), o);
+        let mut a = probe::global_args(&self.tool_paths(), o, &job.url);
         a.extend(probe::context_args(&job.url, &job.context, o, cookie_file));
         a.extend(job.args.iter().cloned());
         a.extend(o.extra_ytdlp_args.iter().cloned());
@@ -557,6 +594,19 @@ impl VideoService {
         if !job.output_dir.as_os_str().is_empty() {
             tokio::fs::create_dir_all(&job.output_dir).await?;
         }
+        // An MP4 that yt-dlp's ffmpeg writes gets the movie timescale pinned too (#241).
+        let pinned;
+        let pin = ffmpeg::ytdlp_movie_timescale_args(&job.args);
+        let job = match self.tool_paths().ffmpeg {
+            Some(ff) if !pin.is_empty() && ffmpeg::knows_movie_timescale(&ff).await => {
+                pinned = YtDlpJob {
+                    args: [job.args.clone(), pin].concat(),
+                    ..job.clone()
+                };
+                &pinned
+            }
+            _ => job,
+        };
         let cookie_file = probe::write_cookie_file(&job.url, &job.context)?;
         let args = self.command_line_with(job, cookie_file.as_ref().map(|f| f.0.as_path()), opts);
         let part = job.section.map(|s| s.length());

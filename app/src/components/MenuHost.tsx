@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Icon } from "../design/icons";
 import { type MenuEntry, useUi } from "../lib/ui";
+import { keyLabel } from "../lib/platform";
 
 type Item = Extract<MenuEntry, { label: string }>;
 const isItem = (e: MenuEntry): e is Item => "label" in e;
@@ -21,7 +22,8 @@ export function MenuHost() {
   const menu = useUi((s) => s.menu);
   const close = useUi((s) => s.closeMenu);
   if (!menu) return null;
-  return createPortal(<MenuPanel entries={menu.entries} x={menu.x} y={menu.y} minWidth={menu.minWidth} onClose={close} root />, document.body);
+  // React can batch a close and reopen. Each menu needs fresh focus and submenu state.
+  return createPortal(<MenuPanel key={menu.id} entries={menu.entries} x={menu.x} y={menu.y} minWidth={menu.minWidth} onClose={close} root />, document.body);
 }
 
 function MenuPanel({
@@ -156,7 +158,8 @@ function MenuPanel({
             }}
             onClick={() => run(e, i)}
           >
-            {e.checked !== undefined ? (
+            {/* A checkable entry with an icon ("Keep in list") shows the icon until it's checked. */}
+            {e.checked !== undefined && (e.checked || !e.icon) ? (
               <span className="menu__check">{e.checked && <Icon name="check" size={14} strokeWidth={2.2} />}</span>
             ) : e.icon ? (
               <Icon name={e.icon} size={15} />
@@ -164,7 +167,7 @@ function MenuPanel({
               <span className="menu__check" />
             )}
             <span className="menu__text">{e.label}</span>
-            {e.kbd && <span className="kbd-hint">{e.kbd}</span>}
+            {e.kbd && <span className="kbd-hint">{keyLabel(e.kbd)}</span>}
             {e.submenu && <Icon name="chevron-right" size={13} className="menu__chev" />}
           </div>
         );

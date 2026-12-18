@@ -2,6 +2,7 @@
 //! requests, response validation, auth handshakes, mirror/redirect fallback.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use reqwest::StatusCode;
@@ -65,6 +66,8 @@ pub(crate) struct Probe {
     pub info: ProbeInfo,
     pub mode: ProbeMode,
     pub stream: Option<HttpStream>,
+    /// See [`super::whole_file_md5`].
+    pub content_md5: Option<String>,
 }
 
 /// One worker's HTTP connection.
@@ -109,6 +112,9 @@ pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
     }
     s
 }
+
+/// Prism's own name, for servers that refuse a browser's.
+const OWN_NAME: &str = concat!("Prism/", env!("CARGO_PKG_VERSION"));
 
 fn map_send_error(e: reqwest::Error) -> FetchError {
     if e.is_timeout() {
@@ -164,11 +170,16 @@ impl HttpFetcher {
             HttpMethod::Get => reqwest::Method::GET,
             HttpMethod::Post => reqwest::Method::POST,
         };
+        let own_site = self.ctx.sources.is_own_site(url);
         let mut headers = self.ctx.headers.clone();
-        if headers.contains_key(header::AUTHORIZATION) && !self.ctx.sources.is_own_site(url) {
+        if !own_site {
             // A redirect target on another server (a CDN's signed link) doesn't get the site's
             // credentials, the same as the redirect itself (reqwest drops them across sites).
             headers.remove(header::AUTHORIZATION);
+            headers.remove(header::COOKIE);
+        }
+        if self.ctx.own_name.load(Ordering::Relaxed) {
+            headers.insert(header::USER_AGENT, HeaderValue::from_static(OWN_NAME));
         }
         let mut rb = client.request(method, url.clone()).headers(headers);
         if let Some((from, to)) = range {
@@ -183,7 +194,7 @@ impl HttpFetcher {
         {
             rb = rb.header(header::IF_RANGE, v);
         }
-        if let Some(a) = authorization {
+        if own_site && let Some(a) = authorization {
             rb = rb.header(header::AUTHORIZATION, a);
         }
         if let Some(b) = &self.ctx.body {
@@ -256,18 +267,38 @@ impl HttpFetcher {
             HttpMethod::Get => "GET",
             HttpMethod::Post => "POST",
         };
+        let own_site = self.ctx.sources.is_own_site(url);
         let mut rounds = 0;
         loop {
-            let resp = if self.ctx.auth.uses_ntlm() && !self.ntlm_ready {
+            let resp = if own_site && self.ctx.auth.uses_ntlm() && !self.ntlm_ready {
                 self.ntlm_handshake(&client, url, range, if_range).await?
             } else {
-                let auth = self.ctx.auth.authorization(method, url);
-                self.request(&client, url, range, if_range, auth)
+                let auth = if own_site {
+                    self.ctx.auth.authorization(method, url)
+                } else {
+                    None
+                };
+                match self
+                    .request(&client, url, range, if_range, auth)
                     .send()
                     .await
-                    .map_err(map_send_error)?
+                {
+                    Ok(resp) => resp,
+                    // Some servers hang up on a client that says it is Chrome but doesn't
+                    // connect like one, and serve anything that gives another name (#402).
+                    Err(e) if self.hung_up_on_a_browser(&e) => {
+                        tracing::info!(
+                            host = url.host_str().unwrap_or_default(),
+                            "the server closed the connection without an answer; asking again as {OWN_NAME}"
+                        );
+                        self.ctx.own_name.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    Err(e) => return Err(map_send_error(e)),
+                }
             };
-            if resp.status() == StatusCode::UNAUTHORIZED
+            if own_site
+                && resp.status() == StatusCode::UNAUTHORIZED
                 && rounds < 2
                 && self.ctx.auth.has_credentials()
             {
@@ -291,6 +322,18 @@ impl HttpFetcher {
             }
             return Ok(resp);
         }
+    }
+
+    /// Whether a request under a browser's name got no answer at all: the connection was made and
+    /// closed again, and this server hasn't answered anything yet. Asked once per download.
+    fn hung_up_on_a_browser(&self, e: &reqwest::Error) -> bool {
+        self.ctx.method == HttpMethod::Get
+            && e.is_request()
+            && !e.is_connect()
+            && !e.is_timeout()
+            && !self.ctx.was_probed()
+            && !self.ctx.own_name.load(Ordering::Relaxed)
+            && self.ctx.spec.user_agent.contains("Chrome/")
     }
 
     /// NTLM: negotiate → challenge → authenticate, all on this worker's single connection.
@@ -335,17 +378,18 @@ impl HttpFetcher {
             .map_err(map_send_error)
     }
 
-    /// First request of a fresh download: `GET Range: bytes=0-<first_chunk-1>` (or no range
-    /// for POST). The body becomes the first worker's stream.
+    /// First request of a fresh download: `GET Range: bytes=0-<first_chunk-1>`, `bytes=0-` for
+    /// the whole file when `first_chunk` is `None` (or no range for POST). The body becomes the
+    /// first worker's stream.
     pub(crate) async fn probe(
         &mut self,
-        first_chunk: u64,
+        first_chunk: Option<u64>,
         use_ranges: bool,
     ) -> Result<Probe, FetchError> {
         let url = self.ctx.sources.original();
         let mut use_ranges = use_ranges;
         loop {
-            let range = use_ranges.then_some((0, Some(first_chunk)));
+            let range = use_ranges.then_some((0, first_chunk));
             let resp = self.send(&url, range, None).await?;
             self.ctx
                 .sources
@@ -374,14 +418,17 @@ impl HttpFetcher {
                             return Ok(Probe {
                                 info,
                                 mode,
+                                content_md5: super::whole_file_md5(&headers),
                                 stream: Some(HttpStream {
                                     resp,
                                     end: Some(b + 1),
                                 }),
                             });
                         }
-                        // Unknown total or odd range: fall back to a plain request.
-                        _ => use_ranges = false,
+                        // Unknown total or odd range: fall back to a plain request, once (a
+                        // server answering that one the same way would be asked forever).
+                        _ if use_ranges => use_ranges = false,
+                        _ => return Err(FetchError::fatal(EngineError::RangeNotSupported)),
                     }
                 }
                 200 => {
@@ -404,6 +451,7 @@ impl HttpFetcher {
                         info,
                         mode,
                         stream: Some(HttpStream { resp, end: size }),
+                        content_md5: None,
                     });
                 }
                 416 if use_ranges => {
@@ -417,6 +465,7 @@ impl HttpFetcher {
                             info,
                             mode: ProbeMode::Empty,
                             stream: None,
+                            content_md5: None,
                         });
                     }
                     use_ranges = false;
@@ -518,6 +567,15 @@ impl HttpFetcher {
                         self.ctx.sources.bench(src);
                         continue;
                     }
+                    // A server that sends only from the start (Bandcamp, #336) answers every
+                    // later range this way: retrying never ends. A new download starts over in
+                    // one piece instead.
+                    let in_a_row = self.ctx.ignored_ranges.fetch_add(1, Ordering::AcqRel) + 1;
+                    if in_a_row >= super::IGNORED_RANGES_LIMIT
+                        && self.ctx.may_restart_in_one_piece.load(Ordering::Acquire)
+                    {
+                        return Err(FetchError::fatal(EngineError::RangeNotSupported));
+                    }
                     return Err(FetchError::transient(EngineError::network(
                         "the server ignored the range request (HTTP 200)",
                     )));
@@ -604,6 +662,8 @@ impl HttpFetcher {
             if let (Some(e1), Some(e2)) =
                 (strong_etag(v.etag.as_deref()), strong_etag(got.as_deref()))
                 && e1 != e2
+                // Another upload of the same file: same size, same hash of the whole file (#201).
+                && (v.content_md5.is_none() || super::whole_file_md5(resp.headers()) != v.content_md5)
             {
                 return Err(FetchError::fatal(EngineError::ValidatorMismatch));
             }
@@ -612,6 +672,7 @@ impl HttpFetcher {
         // checked): its failure streak resets.
         self.ctx.sources.mark_ok(src);
         self.ctx.mark_probed();
+        self.ctx.ignored_ranges.store(0, Ordering::Release);
         Ok(HttpStream {
             resp,
             end: Some(b + 1),
@@ -659,7 +720,7 @@ pub(crate) fn probe_info(
     let h = resp.headers();
     let mime = header_string(h, header::CONTENT_TYPE)
         .map(|m| m.split(';').next().unwrap_or("").trim().to_string());
-    let cd = header_string(h, header::CONTENT_DISPOSITION);
+    let cd = super::header_text(h, header::CONTENT_DISPOSITION);
     ProbeInfo {
         final_url: resp.url().clone(),
         file_name: filename::derive_file_name(cd.as_deref(), resp.url(), mime.as_deref()),
@@ -672,5 +733,7 @@ pub(crate) fn probe_info(
             .get(header::ACCEPT_RANGES)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().contains("bytes")),
+        content_encoding: header_string(h, header::CONTENT_ENCODING)
+            .filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("identity")),
     }
 }

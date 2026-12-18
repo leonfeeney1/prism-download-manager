@@ -35,7 +35,10 @@
 .nav[data-more-above][data-more-below] { -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28px, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to bottom, transparent, #000 28px, #000 calc(100% - 36px), transparent); }
 .sidebar .side-item { width: 100%; text-align: start; }
 .sidebar .side-item .count { margin-inline-end: -4px; }
+.sidebar .side-beta { margin-inline-start: auto; font-size: 9.5px; letter-spacing: 0.04em; text-transform: uppercase; padding-block: 0; }
+.sidebar[data-collapsed] .side-beta { display: none; }
 .side-section { padding: 14px 6px 5px 10px; display: flex; align-items: center; justify-content: space-between; }
+.side-divider { height: 1px; margin: 12px 10px 6px; background: var(--divider); }
 .side-section__add { width: 22px; height: 22px; display: grid; place-items: center; border-radius: 6px; color: var(--text-tertiary); opacity: 0.8; }
 .side-section__add:hover { background: var(--state-hover); color: var(--text-primary); opacity: 1; }
 .q-live { color: var(--accent); font-size: var(--text-xs); font-weight: 600; display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
@@ -71,6 +74,56 @@
 /* Compact view: no sidebar, the list takes the whole window. */
 .win--compact .sheet { inset-inline-start: 8px; }
 
+/* The sidebar collapsing or expanding (PR #379, `toggleSidebar`): snapshots move, so the glass
+   and the virtualized list resize once. Text and icons keep their size as the two edges move
+   together. The names are set only while it runs. */
+.sidebar-moving .win > .sidebar { view-transition-name: sidebar; }
+.sidebar-moving .win > .sheet { view-transition-name: downloads; }
+::view-transition-group(sidebar),
+::view-transition-group(downloads) {
+  animation-duration: var(--dur-slow);
+  animation-timing-function: var(--ease-standard);
+}
+::view-transition-old(sidebar),
+::view-transition-new(sidebar),
+::view-transition-old(downloads),
+::view-transition-new(downloads) {
+  height: 100%;
+  overflow: clip;
+  object-fit: none;
+  object-position: left top;
+}
+[dir="rtl"]::view-transition-old(sidebar),
+[dir="rtl"]::view-transition-new(sidebar),
+[dir="rtl"]::view-transition-old(downloads),
+[dir="rtl"]::view-transition-new(downloads) { object-position: right top; }
+
+/* Icon rail (#239): the sidebar narrowed to its icons; the sheet moves in with it. */
+.win--rail .sheet { inset-inline-start: calc(var(--sidebar-w-collapsed) + 16px); }
+.sidebar[data-collapsed] { width: var(--sidebar-w-collapsed); }
+.sidebar[data-collapsed] .brand { flex-direction: column; height: auto; gap: 4px; padding: 10px 0 6px; }
+.sidebar[data-collapsed] .brand__name,
+.sidebar[data-collapsed] .side-item__label,
+.sidebar[data-collapsed] .side-item .count,
+.sidebar[data-collapsed] .q-time,
+.sidebar[data-collapsed] .side-section .t-overline,
+.sidebar[data-collapsed] .side-section__add,
+.sidebar[data-collapsed] .speedcard__top,
+.sidebar[data-collapsed] .speedcard .spark,
+.sidebar[data-collapsed] .speedcard__row,
+.sidebar[data-collapsed] .side-foot__status .ellipsis { display: none; }
+.sidebar[data-collapsed] .nav { padding-inline: 7px; }
+.sidebar[data-collapsed] .side-item { justify-content: center; padding-inline: 0; }
+/* A running queue keeps its live dot, without the number. */
+.sidebar[data-collapsed] .q-live { font-size: 0; gap: 0; }
+.sidebar[data-collapsed] .side-section { padding: 7px 10px; }
+.sidebar[data-collapsed] .side-section::before { content: ""; flex: 1; height: 1px; background: var(--divider); }
+.sidebar[data-collapsed] .speedcard { margin-inline: 6px; padding: 8px 2px; text-align: center; }
+.sidebar[data-collapsed] .speedcard__val { font-size: 13px; margin-top: 0; }
+.sidebar[data-collapsed] .speedcard__val small { display: block; margin: 0; font-size: 9px; }
+.sidebar[data-collapsed] .side-foot { flex-direction: column; gap: 4px; padding-inline: 0; }
+.sidebar[data-collapsed] .side-foot__status { flex: none; padding: 6px; }
+
 .toolbar {
   display: flex;
   align-items: center;
@@ -79,17 +132,33 @@
   border-bottom: 1px solid var(--divider);
   min-width: 0;
 }
-.toolbar .btn--primary { margin-inline-end: 8px; padding: 0 12px 0 10px; flex: none; }
+/* One row of buttons: what doesn't fit wraps onto a second row, out of sight, so the search
+   and the window buttons are never pushed off the window (#182). */
+.toolbar__tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  gap: 20px 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 52px;
+  padding: 9px 3px;
+  margin-inline-start: -3px;
+  overflow: hidden;
+}
+.toolbar .btn--primary { margin-inline-end: 8px; padding: 0 12px 0 10px; flex: none; white-space: nowrap; }
 .toolbar .spacer { flex: 1; align-self: stretch; }
 .toolbar .tb-btn { flex: none; }
-.search { width: 248px; margin-inline-end: 6px; flex: 0 1 248px; min-width: 140px; }
+/* The search gives way first, then the buttons drop out. */
+.search { width: 248px; margin-inline-end: 6px; flex: 0 1000 248px; min-width: 140px; }
 .search .kbd { margin-inline-start: auto; }
 .search__clear { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; color: var(--text-tertiary); }
 .search__clear:hover { color: var(--text-primary); background: var(--state-hover); }
-.toolbar .caption { height: 52px; margin-inline-start: 6px; }
+.toolbar .caption { height: 52px; margin-inline-start: 6px; flex: none; }
 .toolbar .caption__btn { width: 44px; }
 @media (max-width: 1180px) {
-  .toolbar .tb-sep:nth-of-type(3), .toolbar [aria-label="Batch download"], .toolbar [aria-label^="Speed limiter"], .toolbar [aria-label="Mini window"] { display: none; }
+  .toolbar .toolbar-wide-only { display: none; }
 }
 
 .titlerow { display: flex; align-items: center; gap: 12px; padding: 0 16px 0 20px; min-width: 0; }
@@ -103,7 +172,9 @@
 .table__body {
   position: absolute;
   inset: 0;
-  overflow: auto;
+  /* The columns fit the width (fitColumns): nothing to scroll sideways, so a touchpad's
+     sideways swipe can't slide the rows and cut the names off. */
+  overflow: hidden auto;
   outline: none;
   padding-bottom: var(--statusbar-h);
 }
@@ -129,6 +200,10 @@
 .th.sortable:hover { color: var(--text-secondary); }
 .th.sorted { color: var(--text-secondary); }
 .th__label { overflow: hidden; text-overflow: ellipsis; }
+/* Dragging a header (#224): it dims, and the column it would land on shows a bar on the side it goes. */
+.th--drag { opacity: 0.45; }
+.th--drop::before { content: ""; position: absolute; inset-inline-start: 0; top: 4px; bottom: 4px; width: 2px; border-radius: 1px; background: var(--accent); }
+.th--drop-after::before { inset-inline-start: auto; inset-inline-end: 0; }
 .th__resize { position: absolute; inset-inline-end: -4px; top: 6px; bottom: 6px; width: 8px; cursor: col-resize; z-index: 1; }
 .th__resize::after { content: ""; position: absolute; inset-inline-start: 3.5px; top: 2px; bottom: 2px; width: 1px; background: var(--divider); }
 .th:hover .th__resize::after, .th__resize:hover::after { background: var(--border-strong); }
@@ -157,11 +232,24 @@
 .chk { display: grid; place-items: center; }
 .chk .checkbox { opacity: 0; transition: opacity var(--dur-fast) var(--ease-standard); }
 .row:hover .chk .checkbox, .row.is-selected .chk .checkbox, .chk .checkbox:focus-visible { opacity: 1; }
+/* The header's select-all box (#227): shown while the pointer is over the list, or something is selected. */
+.table__body:hover .chk--all .checkbox, .chk--some .checkbox { opacity: 1; }
 .namecell { display: flex; align-items: center; gap: 12px; }
 .row-lead { width: 44px; height: 28px; display: grid; place-items: center; flex: none; }
 .name { display: grid; gap: 2px; min-width: 0; }
 .name__t { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Kept in the list (#217): a small lock before the name. */
+.name__pin { display: inline-block; vertical-align: -1px; margin-inline-end: 5px; color: var(--accent); }
 .name__m { font-size: 11.5px; color: var(--text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A finished download whose file is gone (#225): a quiet word before the meta line, or a dot on
+   the file's icon in compact rows. */
+.name__missing { color: rgb(var(--warning-rgb) / 0.8); }
+.name__archive--needsPassword, .name__archive--waiting { color: rgb(var(--warning-rgb) / 0.8); }
+.name__archive--failed { color: rgb(var(--danger-rgb) / 0.85); }
+.row-lead.is-draggable { cursor: grab; }
+.row-lead.is-draggable:active { cursor: grabbing; }
+.row-lead--missing { position: relative; }
+.row-lead--missing::after { content: ""; position: absolute; inset-inline-end: 1px; bottom: -1px; width: 7px; height: 7px; border-radius: 50%; background: rgb(var(--warning-rgb) / 0.85); box-shadow: 0 0 0 2px var(--surface-base); }
 .num { text-align: end; font-variant-numeric: tabular-nums; color: var(--text-secondary); white-space: nowrap; }
 .cell-date { font-size: 12px; }
 .path { font-size: 11px; }
@@ -264,6 +352,10 @@
   border-radius: 0;
 }
 .sb { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+/* In a narrow window (or with long labels) the queue texts give way, never the buttons on the
+   right (#182). */
+.statusbar > .sb:not(.down):not(.sb--btn) { flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.statusbar > .sb--btn, .statusbar > .sb.down { flex: none; }
 .sb b { color: var(--text-secondary); font-weight: 500; font-variant-numeric: tabular-nums; }
 .sb.down b { color: var(--accent); }
 .sb--btn { height: 22px; padding: 0 6px; margin: 0 -6px; border-radius: 6px; color: inherit; font: inherit; }
@@ -304,3 +396,9 @@
 }
 .post-banner__icon { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: rgb(var(--warning-rgb) / 0.15); color: var(--warning); }
 .post-banner > div { flex: 1; }
+
+/* ---- category icon picker (#188) ------------------------------------------------- */
+.iconpick { display: grid; grid-template-columns: repeat(10, 32px); gap: 4px; }
+.iconpick__btn { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--text-secondary); }
+.iconpick__btn:hover { background: var(--state-hover); color: var(--text-primary); }
+.iconpick__btn.on { background: var(--state-selected); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }

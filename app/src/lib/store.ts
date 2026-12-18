@@ -3,7 +3,11 @@
 
 import { create } from "zustand";
 import { api, onCoreEvent } from "./api";
-import { soundFile } from "./sounds";
+import { isAsleep, onAsleepChange } from "./asleep";
+import { parseHex, setCustomAccent } from "./color";
+import { parseRoute } from "./route";
+import { customSoundFile, NATIVE_SOUNDS, soundFile } from "./sounds";
+import { applyZoom, uiZoom } from "./zoom";
 import type {
   Bootstrap,
   Category,
@@ -43,8 +47,11 @@ export interface AppState {
   search: string;
   sort: { key: SortKey; dir: 1 | -1 };
   postAction: { action: string; deadline: number } | null;
+  /** Finished downloads whose file is gone from its folder (#225), checked by `refreshMissing`. */
+  missing: Record<string, true>;
 
   init: () => Promise<void>;
+  refreshMissing: () => Promise<void>;
   setView: (v: View) => void;
   select: (ids: string[], anchor?: string | null) => void;
   setSearch: (s: string) => void;
@@ -55,6 +62,10 @@ export interface AppState {
 const ACTIVE: Status[] = ["connecting", "downloading", "retrying", "processing"];
 
 export const isActive = (s: Status) => ACTIVE.includes(s);
+
+/** Categories shown in the UI (#216): off hides them in the sidebar, the download windows, the
+ * details and under file names. Downloads still get one, for their folder. */
+export const useCategoriesShown = (): boolean => useApp((s) => s.settings?.appearance.showCategories ?? true);
 
 export const useApp = create<AppState>((set, get) => ({
   ready: false,
@@ -72,6 +83,15 @@ export const useApp = create<AppState>((set, get) => ({
   search: "",
   sort: { key: "added", dir: -1 },
   postAction: null,
+  missing: {},
+
+  refreshMissing: async () => {
+    const ids = await api.missingFiles().catch(() => null);
+    if (!ids) return;
+    const before = get().missing;
+    const same = ids.length === Object.keys(before).length && ids.every((id) => before[id]);
+    if (!same) set({ missing: Object.fromEntries(ids.map((id) => [id, true as const])) });
+  },
 
   init: async () => {
     if (get().ready) return;
@@ -88,6 +108,10 @@ export const useApp = create<AppState>((set, get) => ({
       queues: boot.queues,
       settings: boot.settings,
       grabberProjects: boot.grabberProjects,
+      // The list it opens on (#213); the compact view has no sidebar to leave it.
+      ...(boot.settings.appearance.startView === "unfinished" && !boot.settings.appearance.compactView
+        ? { view: { kind: "status" as const, id: "unfinished" as const } }
+        : {}),
     });
     applyAppearance(boot.settings);
     await onCoreEvent(handleEvent);
@@ -105,6 +129,29 @@ export const useApp = create<AppState>((set, get) => ({
     applyAppearance(settings);
   },
 }));
+
+/** Progress that came while the window was asleep: the latest of each download. */
+const sleepingProgress = new Map<string, Progress>();
+
+function applyProgress(payload: Progress[]) {
+  // #41: progress that arrives after its download finished would keep the row "downloading"
+  // until the window is opened again. A download that starts again always reports an active
+  // status (itemUpdated) before its first progress, so a stopped item's progress is stale.
+  const st = useApp.getState();
+  const progress = { ...st.progress };
+  for (const p of payload) {
+    const item = st.items[p.id];
+    if (!item || isActive(item.status)) progress[p.id] = p;
+  }
+  useApp.setState({ progress });
+}
+
+onAsleepChange(() => {
+  if (isAsleep() || !sleepingProgress.size) return;
+  const payload = [...sleepingProgress.values()];
+  sleepingProgress.clear();
+  applyProgress(payload);
+});
 
 export function handleEvent(e: CoreEvent) {
   const st = useApp.getState();
@@ -145,15 +192,13 @@ export function handleEvent(e: CoreEvent) {
       break;
     }
     case "progress": {
-      // #41: progress that arrives after its download finished would keep the row "downloading"
-      // until the window is opened again. A download that starts again always reports an active
-      // status (itemUpdated) before its first progress, so a stopped item's progress is stale.
-      const progress = { ...st.progress };
-      for (const p of e.payload) {
-        const item = st.items[p.id];
-        if (!item || isActive(item.status)) progress[p.id] = p;
+      // A minimized or hidden window keeps only the latest and shows it when it's back (#396):
+      // nobody sees its rows change four times a second.
+      if (isAsleep()) {
+        for (const p of e.payload) sleepingProgress.set(p.id, p);
+        break;
       }
-      useApp.setState({ progress });
+      applyProgress(e.payload);
       break;
     }
     case "queuesChanged":
@@ -190,6 +235,8 @@ export function handleEvent(e: CoreEvent) {
  * show the desktop, whatever it looks like, behind the light or dark theme.
  */
 let nativeMaterial = true;
+/** This window's frame has been set (see `applyAppearance`). */
+let frameSet = false;
 
 export function applyAppearance(s: Settings) {
   const root = document.documentElement;
@@ -197,13 +244,31 @@ export function applyAppearance(s: Settings) {
   const systemDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? true;
   const theme = a.theme === "system" ? (systemDark ? "dark" : "light") : a.theme;
   root.dataset.theme = theme;
-  root.dataset.accent = a.accent || "prism";
+  // A custom accent sets the same tokens a preset does, on the root itself.
+  const custom = a.accent === "custom" ? parseHex(a.customAccent) : null;
+  root.dataset.accent = custom ? "custom" : a.accent || "prism";
+  setCustomAccent(root, custom, theme === "light" ? "light" : "dark");
   root.dataset.density = a.density;
-  root.classList.toggle("no-blur", a.reduceTransparency);
-  const reduced =
-    a.motion === "reduced" || (a.motion === "system" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-  root.classList.toggle("reduce-motion", !!reduced);
-  root.classList.toggle("window-material", a.windowMaterial && nativeMaterial);
+  // Lightweight mode (#396): no glass, material, shadows or animations, whatever the settings
+  // under it say (they keep their values for when it's off again).
+  const light = !!a.lightweight;
+  root.classList.toggle("lightweight", light);
+  root.classList.toggle("no-blur", a.reduceTransparency || light);
+  root.classList.toggle("reduce-motion", motionReduced(a));
+  root.classList.toggle("window-material", a.windowMaterial && nativeMaterial && !light);
+  // A dialog keeps the frame it was created with (only the main window's changes while it's
+  // open): with the class following the setting, one open at the switch lost its buttons.
+  if (!frameSet || parseRoute(location.hash).name === "main") {
+    root.classList.toggle("system-frame", !!a.systemTitleBar);
+    frameSet = true;
+  }
+  applyZoom(uiZoom(s));
+}
+
+/** Motion is reduced: by the setting, by the system's when Prism follows it, or by lightweight mode. */
+export function motionReduced(a: Settings["appearance"]): boolean {
+  if (a.lightweight || a.motion === "reduced") return true;
+  return a.motion === "system" && typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 }
 
 if (typeof window !== "undefined") {
@@ -214,16 +279,56 @@ if (typeof window !== "undefined") {
 }
 
 const soundCache: Record<string, HTMLAudioElement> = {};
+/** A sound of one's own plays this long at most (#190), as CUSTOM_MAX in sound.rs. */
+export const CUSTOM_SOUND_MAX_MS = 5000;
+/** The sound playing now: a new one stops it, so sounds picked one after another don't overlap
+ *  (#190). */
+let playing: { audio: HTMLAudioElement; timer?: ReturnType<typeof setTimeout> } | null = null;
+
+function start(audio: HTMLAudioElement, volume: number, maxMs?: number) {
+  if (playing) {
+    clearTimeout(playing.timer);
+    if (playing.audio !== audio) playing.audio.pause();
+  }
+  audio.volume = volume;
+  audio.currentTime = 0;
+  const now = { audio, timer: maxMs ? setTimeout(() => audio.pause(), maxMs) : undefined };
+  playing = now;
+  return audio.play();
+}
+/** Sound files of the user's own, read once each (by path; the address of their bytes). */
+const customCache: Record<string, Promise<string>> = {};
 
 /** Plays `kind`'s sound; `completeSound` previews a complete sound other than the chosen one. */
 export function playSound(kind: string, completeSound?: string) {
   const s = useApp.getState().settings;
   if (!s?.sounds.enabled) return;
-  const file = soundFile(kind, completeSound ?? s.sounds.completeSound);
-  const audio = (soundCache[file] ??= new Audio(`/sounds/${file}.wav`));
-  audio.volume = Math.max(0, Math.min(1, s.sounds.volume));
-  audio.currentTime = 0;
-  void audio.play().catch(() => undefined);
+  if (NATIVE_SOUNDS) {
+    void api.playSound(kind, completeSound).catch(() => undefined);
+    return;
+  }
+  const complete = completeSound ?? s.sounds.completeSound;
+  const volume = Math.max(0, Math.min(1, s.sounds.volume));
+  const builtIn = () => {
+    const file = soundFile(kind, complete);
+    const audio = (soundCache[file] ??= new Audio(`/sounds/${file}.wav`));
+    void start(audio, volume).catch(() => undefined);
+  };
+  const custom = customSoundFile(s.sounds, kind, complete);
+  if (!custom) return builtIn();
+  // A file of one's own (#67): read through the app (the window can't open local files), and
+  // Prism's sound when it can't be read or played.
+  const src = (customCache[custom] ??= api.readSoundFile(custom).then((b) => URL.createObjectURL(new Blob([b]))));
+  src.then(
+    (url) => {
+      const audio = (soundCache[`custom:${custom}`] ??= new Audio(url));
+      return start(audio, volume, CUSTOM_SOUND_MAX_MS);
+    },
+  ).catch(() => {
+    delete customCache[custom];
+    delete soundCache[`custom:${custom}`];
+    builtIn();
+  });
 }
 
 /** Items visible in the current view, filtered by search and sorted. */

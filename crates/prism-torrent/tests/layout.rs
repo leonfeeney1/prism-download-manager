@@ -77,13 +77,18 @@ fn write(path: &Path, data: &[u8]) {
 
 /// Adds the torrent and waits until the session has checked the data on disk.
 async fn finished(engine: &TorrentEngine, source: &TorrentSource, out: &Path) -> bool {
+    added(engine, source, out).await.0
+}
+
+/// [`finished`], with the torrent's hash.
+async fn added(engine: &TorrentEngine, source: &TorrentSource, out: &Path) -> (bool, String) {
     let hash = engine.add(source, out, None, false).await.unwrap();
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
         if let Some(p) = engine.progress(&hash)
             && p.state != prism_torrent::TorrentState::Initializing
         {
-            return p.finished;
+            return (p.finished, hash);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -172,4 +177,222 @@ fn folder_names_are_safe_everywhere() {
     ] {
         assert_eq!(content_path(out, &meta(name)), out.join(folder), "{name:?}");
     }
+}
+
+/// GHSA-p4jr-mgjh-7vfr: on Windows `C:x` in a torrent's file path is a drive, and the session
+/// would create that file outside the download folder. Such a torrent is not added; elsewhere
+/// it is an ordinary name.
+#[tokio::test]
+async fn a_file_outside_the_torrents_folder_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("Downloads");
+    let a = contents(4, PIECE);
+    let b = contents(5, PIECE / 3);
+    let bytes = torrent(
+        "pack",
+        &[(&["a.bin"], a), (&["C:prism-escape-test.bin"], b)],
+    );
+    let engine = TorrentEngine::start_offline(dir.path().join("default"))
+        .await
+        .unwrap();
+    let source = TorrentSource::File(bytes);
+    let added = engine.add(&source, &out, None, true).await;
+    if cfg!(windows) {
+        let e = added.unwrap_err().to_string();
+        assert!(e.contains("outside its folder"), "{e}");
+        let escaped = Path::new("C:prism-escape-test.bin");
+        let leaked = escaped.exists();
+        let _ = std::fs::remove_file(escaped);
+        assert!(!leaked, "a file was created outside the download folder");
+    } else {
+        added.unwrap();
+    }
+    engine.shutdown().await;
+}
+
+/// Waits up to 10 s for the session to know (or not know) a torrent.
+async fn managed(engine: &TorrentEngine, hash: &str, want: bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if engine.is_managed(hash) == want {
+            return want;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    !want
+}
+
+/// #82: a finished torrent leaves the session with its file closed and kept, and a saved
+/// finished torrent isn't loaded again at the next start, so a deleted file stays deleted.
+#[tokio::test]
+async fn a_finished_torrent_lets_go_of_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("Downloads");
+    let state = dir.path().join("state");
+    let data = contents(4, 3 * PIECE + 11);
+    let bytes = torrent("song.flac", &[(&["song.flac"], data.clone())]);
+    let file = out.join("song.flac");
+    write(&file, &data);
+    let source = TorrentSource::File(bytes);
+    let keep_all = |_: &str| true;
+
+    // Finished and removed without deleting: the data stays and nothing holds the file.
+    let engine = TorrentEngine::start_offline_saved(&state, dir.path().join("d"), &keep_all)
+        .await
+        .unwrap();
+    let (done, hash) = added(&engine, &source, &out).await;
+    assert!(done);
+    engine.remove(&hash, false).await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), data, "the file stays");
+    let moved = out.join("moved.flac");
+    std::fs::rename(&file, &moved).expect("nothing holds the file open");
+    std::fs::rename(&moved, &file).unwrap();
+    engine.shutdown().await;
+    let engine = TorrentEngine::start_offline_saved(&state, dir.path().join("d"), &keep_all)
+        .await
+        .unwrap();
+    assert!(
+        !managed(&engine, &hash, false).await,
+        "a removed torrent stays removed"
+    );
+    engine.shutdown().await;
+
+    // A finished torrent saved by an older Prism (only paused): loaded again while kept...
+    let engine = TorrentEngine::start_offline_saved(&state, dir.path().join("d"), &keep_all)
+        .await
+        .unwrap();
+    assert!(finished(&engine, &source, &out).await);
+    engine.pause(&hash).await.unwrap();
+    engine.shutdown().await;
+    let engine = TorrentEngine::start_offline_saved(&state, dir.path().join("d"), &keep_all)
+        .await
+        .unwrap();
+    assert!(
+        managed(&engine, &hash, true).await,
+        "the saved state was read"
+    );
+    engine.shutdown().await;
+
+    // ...and forgotten when it isn't: its deleted file doesn't come back.
+    std::fs::remove_file(&file).unwrap();
+    let engine =
+        TorrentEngine::start_offline_saved(&state, dir.path().join("d"), &|h: &str| h != hash)
+            .await
+            .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !engine.is_managed(&hash),
+        "the finished torrent was forgotten"
+    );
+    assert!(!file.exists(), "the deleted file stays deleted");
+    assert!(!state.join(format!("{hash}.torrent")).exists());
+    engine.shutdown().await;
+}
+
+/// A torrent still running when Prism stopped without pausing it (killed, or closed by an
+/// installer) comes back paused, and resuming it works: it used to come back running, unseen,
+/// and resuming failed with "torrent is already live".
+#[tokio::test]
+async fn a_torrent_left_running_comes_back_paused_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("Downloads");
+    let state = dir.path().join("state");
+    let data = contents(5, 4 * PIECE);
+    let source = TorrentSource::File(torrent("show.mkv", &[(&["show.mkv"], data.clone())]));
+    write(&out.join("show.mkv"), &data[..2 * PIECE]);
+    let keep_all = |_: &str| true;
+
+    let engine = TorrentEngine::start_offline_saved(&state, dir.path().join("d"), &keep_all)
+        .await
+        .unwrap();
+    let (done, hash) = added(&engine, &source, &out).await;
+    assert!(!done, "half the data: still downloading");
+    engine.shutdown().await;
+
+    let engine = TorrentEngine::start_offline_saved(&state, dir.path().join("d"), &keep_all)
+        .await
+        .unwrap();
+    assert!(
+        managed(&engine, &hash, true).await,
+        "the saved state was read"
+    );
+    let start = Instant::now();
+    while engine.progress(&hash).map(|p| p.state) != Some(prism_torrent::TorrentState::Paused) {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "it came back paused: {:?}",
+            engine.progress(&hash).map(|p| p.state)
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    engine.resume(&hash).await.unwrap();
+    engine.shutdown().await;
+}
+
+/// The file map shows which pieces are downloaded (#176): with the data of pieces 1 and 3 of 4
+/// on disk, the session's check finds those two, and the map says so in order.
+#[tokio::test]
+async fn the_piece_map_shows_the_pieces_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let data = contents(7, PIECE * 4);
+    let source = TorrentSource::File(torrent("map.bin", &[(&["map.bin"], data.clone())]));
+    let mut partial = vec![0u8; data.len()];
+    for piece in [1, 3] {
+        let r = piece * PIECE..(piece + 1) * PIECE;
+        partial[r.clone()].copy_from_slice(&data[r]);
+    }
+    write(&out.join("map.bin"), &partial);
+    let engine = TorrentEngine::start_offline(out.clone()).await.unwrap();
+    let (done, hash) = added(&engine, &source, &out).await;
+    assert!(!done);
+    let pieces = engine
+        .pieces(&hash, 100)
+        .expect("pieces of a checked torrent");
+    assert_eq!((pieces.total, pieces.done), (4, 2));
+    assert_eq!(pieces.map, vec![0.0, 1.0, 0.0, 1.0]);
+    let pieces = engine.pieces(&hash, 2).unwrap();
+    assert_eq!(pieces.map, vec![0.5, 0.5]);
+    // No network: nobody to download from.
+    assert!(engine.peers(&hash).is_empty());
+    assert!(engine.pieces("0123", 10).is_none());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_files_of_an_added_torrent_can_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let a = contents(3, 2 * PIECE);
+    let b = contents(4, 2 * PIECE);
+    let source = TorrentSource::File(torrent(
+        "pick",
+        &[(&["a.bin"], a.clone()), (&["b.bin"], b.clone())],
+    ));
+    write(&out.join("pick").join("a.bin"), &a);
+    write(&out.join("pick").join("b.bin"), &b);
+    let engine = TorrentEngine::start_offline(out.clone()).await.unwrap();
+    let hash = engine
+        .add(&source, &out, Some(vec![0]), false)
+        .await
+        .unwrap();
+    let total = async |want: u64| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            if let Some(p) = engine.progress(&hash)
+                && p.state != prism_torrent::TorrentState::Initializing
+                && p.total == want
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    };
+    assert!(total(a.len() as u64).await, "only a.bin was asked for");
+    engine.set_only_files(&hash, &[0, 1]).await.unwrap();
+    assert!(total((a.len() + b.len()) as u64).await, "b.bin was added");
+    assert!(engine.set_only_files(&hash, &[5]).await.is_err());
+    assert!(engine.set_only_files("0123", &[0]).await.is_err());
+    engine.shutdown().await;
 }

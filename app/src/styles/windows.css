@@ -33,10 +33,14 @@
 /* ---- capture ------------------------------------------------------------------- */
 .capture .wbody { gap: 11px; }
 .capture .row-save, .torrent .row-save { display: grid; grid-template-columns: minmax(0, 1fr) 170px; gap: 12px; }
+/* Categories hidden (#216): the folder takes the row. */
+.capture .row-save.nocat, .torrent .row-save.nocat { grid-template-columns: minmax(0, 1fr); }
 .capture .checks { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.capture .checks__group { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; min-width: 0; }
 .authbox, .conflict { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: rgb(var(--warning-rgb) / 0.08); box-shadow: inset 0 0 0 1px rgb(var(--warning-rgb) / 0.22); font-size: 12.5px; }
 .authbox .input { flex: 1; }
 .conflict > span { flex: 1; }
+.conflict.already { background: rgb(var(--info-rgb) / 0.08); box-shadow: inset 0 0 0 1px rgb(var(--info-rgb) / 0.22); }
 
 /* "What's inside" a ZIP: a disclosure under the file card, its list scrolling on its own. */
 .zipin { display: grid; gap: 7px; min-width: 0; margin-top: -3px; }
@@ -80,6 +84,13 @@
 .grow2 .ph { width: 46px; height: 30px; border-radius: 6px; object-fit: cover; background: var(--control-bg); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08); }
 .grow2 .file-tile { justify-self: center; }
 .grow2 .nm { min-width: 0; }
+/* Batch: a rename button after the name (shown on hover or focus), and the name's field (#144). */
+.batch .grow2 { grid-template-columns: 20px 46px minmax(0, 1fr) 28px 110px 76px; }
+.batch .nocat .grow2 { grid-template-columns: 20px 46px minmax(0, 1fr) 28px 76px; }
+.batch .grow2.h > :nth-child(3) { grid-column: span 2; }
+.batch__rename { opacity: 0; width: 28px; height: 28px; }
+.grow2:hover .batch__rename, .batch__rename:focus-visible { opacity: 1; }
+.batch__name { height: 24px; width: 100%; font-size: 12.5px; padding: 0 6px; }
 .grow2 .nm b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .grow2 .nm small { display: block; font-size: 11px; color: var(--text-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .grow2 .r { text-align: end; color: var(--text-secondary); }
@@ -170,6 +181,13 @@
 .details .sstat { padding: 7px 8px; }
 .details .sstat .v { font-size: 12.5px; }
 .details .lane { grid-template-columns: 20px minmax(60px, 1fr) 104px 64px; }
+/* Fewer details: no file map or connections; the footer stays at the bottom. Nothing stretches,
+   so the window can be measured to fit its content. */
+.details--fewer .dialog__footer { margin-top: auto; }
+.details__more { margin-inline-end: 4px; color: var(--text-secondary); }
+/* Dev preview: the pretend window shrinks to its content, as the real one does. */
+.preview-window:has(.details--fewer) { height: auto !important; }
+.preview-window .details--fewer { position: relative; }
 .details .dialog__footer .opt { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-secondary); }
 
 /* ---- mini ---------------------------------------------------------------------- */
@@ -188,6 +206,7 @@
 
 /* ---- drop zone -------------------------------------------------------------------- */
 .dropzone-frame { border-radius: 50%; }
+.dropzone-frame::after { display: none; }
 .dropzone { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 50%; transition: transform var(--dur-base) var(--ease-spring), box-shadow var(--dur-base) var(--ease-standard); }
 .dropzone.is-over { transform: scale(0.94); box-shadow: inset 0 0 0 3px var(--accent), 0 0 24px rgb(var(--accent-rgb) / 0.6); }
 .dropzone.is-over .logo-mark { animation: prism-pulse 1s var(--ease-in-out) infinite; }
@@ -310,5 +329,16 @@
 .tjob__actions { display: flex; align-items: center; gap: 4px; }
 
 /* The completion window's quiet Tools buttons. */
+.complete .is-draggable { cursor: grab; -webkit-user-drag: element; }
+.complete .is-draggable:active { cursor: grabbing; }
+.complete__path.is-draggable { transition: box-shadow 0.15s ease, background 0.15s ease; }
+.complete__path.is-draggable:hover { box-shadow: inset 0 0 0 1px var(--border-strong); color: var(--text-secondary); }
+.complete__grip { margin-inline-start: auto; flex: none; opacity: 0.55; }
+.complete__path.is-draggable:hover .complete__grip { opacity: 0.9; }
 .complete__tools { display: flex; align-items: center; gap: 4px; margin: -8px 22px 12px; }
 .complete__tools .btn { color: var(--text-secondary); }
+.complete__archive { gap: 8px; min-width: 0; font-size: 12px; }
+.complete__archive .check { flex: none; }
+.complete__note { min-width: 0; color: var(--text-tertiary); }
+.complete__pw { flex: 1; min-width: 0; }
+.complete__pw .input { height: 28px; }

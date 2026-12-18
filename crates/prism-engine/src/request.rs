@@ -187,6 +187,9 @@ pub struct DownloadRequest {
     /// Override of [`crate::EngineConfig::max_retries`].
     #[serde(default)]
     pub max_retries: Option<u32>,
+    /// Give the finished file the server's modification time (Last-Modified / MDTM) when it sends one.
+    #[serde(default)]
+    pub use_server_timestamp: bool,
     /// Upper bound of a single HTTP range request (e.g. 10 MiB for YouTube formats).
     #[serde(default)]
     pub max_request_size: Option<u64>,
@@ -199,6 +202,10 @@ pub struct DownloadRequest {
     /// video around a part of it). The server must answer range requests.
     #[serde(default)]
     pub window: Option<(u64, u64)>,
+    /// Give the finished file the Mark of the Web (Windows: where it came from, for SmartScreen
+    /// and Office). Settings › Security can turn it off (#348).
+    #[serde(default = "default_true")]
+    pub mark_of_the_web: bool,
 }
 
 impl DownloadRequest {
@@ -228,6 +235,8 @@ impl DownloadRequest {
             max_request_size: None,
             expect_file: false,
             window: None,
+            use_server_timestamp: false,
+            mark_of_the_web: true,
         }
     }
 }

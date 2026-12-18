@@ -165,21 +165,23 @@ function demoParam(name: string): string | null {
 }
 
 const settings: Settings = {
-  general: { launchAtStartup: true, startMinimized: false, closeToTray: true, showCaptureDialog: true, showProgressWindow: false, showCompletionDialog: true, notifications: true, confirmDelete: true, useTrash: true, checkUpdates: true, language: "", removeDeletedFiles: false, hideDockIcon: false },
-  appearance: { theme: (demoParam("theme") as "dark" | "light" | null) ?? "system", accent: "prism", density: demoParam("density") === "compact" ? "compact" : "comfortable", motion: "system", reduceTransparency: false, windowMaterial: false, visibleColumns: ["name", "size", "status", "progress", "speed", "eta", "added"], compactView: demoParam("compact") === "1" },
-  downloads: { defaultDir: "C:\\Users\\you\\Downloads", useCategoryFolders: true, defaultConnections: 8, maxConnections: 32, conflict: "ask", maxRetries: 20, speedLimit: 5 * MB, speedLimiterEnabled: false, verifyChecksums: true, autoStart: true, autoExtract: true, browserMode: "auto", browserPath: "" },
+  general: { launchAtStartup: true, startMinimized: false, closeToTray: true, hideTrayIcon: false, showCaptureDialog: true, skipDialogForCategorized: false, showProgressWindow: false, progressWindowInBackgroundOnly: false, showCompletionDialog: true, completionWindowInBackgroundOnly: false, notifications: true, confirmDelete: true, useTrash: true, checkUpdates: true, language: "", removeDeletedFiles: false, hideDockIcon: false },
+  appearance: { theme: (demoParam("theme") as "dark" | "light" | null) ?? "system", accent: "prism", density: demoParam("density") === "compact" ? "compact" : "comfortable", motion: "system", reduceTransparency: false, windowMaterial: false, lightweight: demoParam("lightweight") === "1", visibleColumns: ["name", "size", "status", "progress", "speed", "eta", "added"], compactView: demoParam("compact") === "1", showCategories: true },
+  downloads: { defaultDir: "C:\\Users\\you\\Downloads", useCategoryFolders: true, defaultConnections: 8, maxConnections: 32, conflict: "ask", maxRetries: 20, maxSimultaneous: 0, speedLimit: 5 * MB, speedLimiterEnabled: false, verifyChecksums: true, autoStart: true, useServerTimestamp: false, markOfTheWeb: true, openWhenFinished: false, openTypes: ["pdf"], secondaryAction: { type: "later" }, autoExtract: true, browserMode: "auto", browserPath: "" },
+  archives: { autoExtract: false, deleteAfter: false, passwords: [] },
   connection: { userAgent: "", connectTimeoutSecs: 15, readTimeoutSecs: 30, httpVersion: "http1", maxConnectionsPerHost: 0, bondInterfaces: false },
-  proxy: { mode: "system", address: "", username: "", password: "", bypass: [] },
-  capture: { enabled: true, extensions: ["zip", "rar", "7z", "exe", "msi", "iso", "mp4", "mkv", "mp3", "pdf"], mimeTypes: ["application/octet-stream"], excludedSites: ["*.update.microsoft.com"], minSizeKb: 0, bypassKey: "alt", videoButton: true, videoMinDurationSecs: 0 },
-  sounds: { enabled: true, onComplete: true, onFailed: true, onQueueDone: true, volume: 0.6, completeSound: "classic" },
+  proxy: { mode: "system", address: "", username: "", password: "", bypass: [], torrents: false },
+  capture: { enabled: true, extensions: ["zip", "rar", "7z", "exe", "msi", "iso", "mp4", "mkv", "mp3", "pdf"], mimeTypes: ["application/octet-stream"], excludedSites: ["*.update.microsoft.com"], minSizeKb: 0, bypassKey: "alt", holdToCapture: false, videoButton: true, videoMinDurationSecs: 0 },
+  sounds: { enabled: true, onComplete: true, onFailed: true, onQueueDone: true, volume: 0.6, completeSound: "classic", customComplete: "", customFailed: "", customQueue: "" },
   clipboard: { monitor: true, ask: true },
   grabber: { defaultDepth: 2, maxPages: 2000, concurrentRequests: 6, respectRobots: true },
   lan: { enabled: false, port: 8421, remoteToken: "" },
   antivirus: { enabled: false, kind: "auto", command: "", args: "", extensions: [] },
   video: { ytdlpPath: "", ffmpegPath: "", autoUpdate: true, preferredHeight: 1080, container: "mp4", audioFormat: "m4a", embedSubtitles: false, subtitleLangs: "en.*", translateSubtitles: false, embedThumbnail: true, embedMetadata: true, embedChapters: true, sponsorblock: "off", accelerate: true, cookiesFromBrowser: "", fileTemplate: "%(title)s [%(id)s].%(ext)s", numberPlaylistVideos: false },
+  hiddenStatisticsSites: [],
   shortcuts: {},
   // The demo bootstrap version: "What's new" opens with ?sheet=whatsnew, or by itself with ?lastseen=1.0.9 (an update).
-  lastSeenVersion: (typeof location === "undefined" ? null : new URLSearchParams(location.search).get("lastseen")) ?? "1.2.3",
+  lastSeenVersion: (typeof location === "undefined" ? null : new URLSearchParams(location.search).get("lastseen")) ?? "1.2.11",
   onboardingDone: typeof location === "undefined" || !new URLSearchParams(location.search).has("onboarding"),
 };
 
@@ -279,6 +281,7 @@ setInterval(tick, 250);
 
 let captureSeq = 0;
 let itemSeq = 0;
+let categorySeq = 0;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const captures: Record<string, CaptureInfo> = {};
 const batches: Record<string, BatchInfo> = {};
@@ -309,7 +312,10 @@ function newItem(fileName: string, url: string, size: number | null, category: s
 }
 
 function startStatus(mode: StartMode): Partial<DownloadItem> {
-  return mode.type === "now" ? { status: "downloading" } : mode.type === "queue" ? { status: "queued", queueId: mode.queueId } : { status: "idle" };
+  if (mode.type === "now") return { status: "downloading" };
+  if (mode.type === "later") return { status: "idle" };
+  const running = queues.find((q) => q.id === mode.queueId)?.running;
+  return { status: running ? "queued" : "idle", queueId: mode.queueId };
 }
 
 function categoryFor(name: string): string {
@@ -640,9 +646,36 @@ function runDemoJob(j: MediaJob, estimate: number) {
 
 const CONVERT_RATIO: Record<string, number> = { mp3: 0.04, m4a: 0.035, wav: 0.3, flac: 0.15, ogg: 0.03, jpg: 0.6, png: 3, webp: 0.35, mp4: 0.8, webm: 0.6, gif: 1.5 };
 
+let statsCleared = false;
+
+function demoStatistics() {
+  if (statsCleared) return { days: [], hosts: [], categories: [], total: { key: "", files: 0, bytes: 0 } };
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const now = new Date();
+  const days = [];
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+  for (let i = 44; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    const quiet = rnd() < 0.22;
+    const files = quiet ? 0 : 1 + Math.floor(rnd() * 9);
+    const bytes = files ? Math.round((0.15 + rnd() * rnd() * 7.5) * 1024 ** 3) : 0;
+    if (files) days.push({ key: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, files, bytes });
+  }
+  const files = days.reduce((a, d) => a + d.files, 0);
+  const bytes = days.reduce((a, d) => a + d.bytes, 0);
+  const split = (shares: [string, number][]) => shares.map(([key, share]) => ({ key, files: Math.max(1, Math.round(files * share)), bytes: Math.round(bytes * share) }));
+  return {
+    days,
+    hosts: split([["sourceforge.net", 0.34], ["YouTube", 0.21], ["releases.ubuntu.com", 0.16], ["BitTorrent", 0.11], ["github.com", 0.08], ["store.steampowered.com", 0.05], ["archive.org", 0.03], ["vimeo.com", 0.02]]),
+    categories: split([["programs", 0.38], ["video", 0.33], ["compressed", 0.17], ["music", 0.07], ["documents", 0.03], ["images", 0.02]]),
+    total: { key: "", files, bytes },
+  };
+}
+
 const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   bootstrap: (): Bootstrap => ({
-    version: "1.2.3",
+    version: "1.2.11",
     items: Object.values(items),
     categories,
     queues,
@@ -828,6 +861,8 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
       files: files.map(([path, size], index) => ({ index, path, size })),
     };
   },
+  torrent_files: async () => ({ meta: await commands.inspect_torrent({}), selected: [0, 2, 3, 4] }),
+  set_torrent_files: () => undefined,
   native_material: () => true,
   media_inspect: async ({ paths }) => {
     await sleep(350);
@@ -888,7 +923,14 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
       emit({ type: "itemUpdated", payload: { ...it } });
     }
   },
-  remove_completed: () => removeWhere((i) => i.status === "completed" && !i.trashed),
+  remove_completed: () => removeWhere((i) => i.status === "completed" && !i.trashed && !i.pinned),
+  set_pinned: ({ ids, pinned }) => {
+    for (const id of ids as string[]) {
+      if (!items[id]) continue;
+      items[id].pinned = !!pinned;
+      emit({ type: "itemUpdated", payload: { ...items[id] } });
+    }
+  },
   empty_trash: () => removeWhere((i) => i.trashed),
   assign_to_queue: ({ ids, queueId }) => {
     for (const id of ids as string[]) {
@@ -896,6 +938,36 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
       if (queueId && items[id].status === "idle") items[id].status = "queued";
       emit({ type: "itemUpdated", payload: { ...items[id] } });
     }
+  },
+  extract_item: ({ id }) => {
+    const item = items[id as string];
+    const folder = item ? `${item.saveDir}\\${item.fileName.replace(/\.(zip|7z|rar|tar(\.\w+)?|tgz)$/i, "")}` : null;
+    if (item) {
+      item.request = { ...(item.request ?? {}), archive: { state: "extracted", folder: folder ?? undefined } };
+      emit({ type: "itemUpdated", payload: { ...item } });
+    }
+    return { folder, reason: null, detail: null, skipped: 0 };
+  },
+  video_file_exists: () => false,
+  missing_files: () => [],
+  // Settings › Statistics: thirty days of made-up history, the same on every visit.
+  statistics: () => demoStatistics(),
+  clear_statistics: () => {
+    statsCleared = true;
+  },
+  remove_old_finished: () => 0,
+  move_to_folder: ({ ids, dir }) => {
+    let moved = 0;
+    let kept = 0;
+    for (const id of ids as string[]) {
+      const it = items[id];
+      if (it.status === "completed" || (it.downloaded === 0 && it.status !== "downloading")) {
+        it.saveDir = String(dir);
+        moved++;
+        emit({ type: "itemUpdated", payload: { ...it } });
+      } else kept++;
+    }
+    return [moved, kept];
   },
   move_in_queue: ({ ids, delta }) => {
     const it = items[(ids as string[])[0]];
@@ -926,7 +998,8 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
     return [...queues];
   },
   upsert_category: ({ category }) => {
-    const c = category as Category;
+    const requested = category as Category;
+    const c = requested.id ? requested : { ...requested, id: `custom-category-${++categorySeq}` };
     const i = categories.findIndex((x) => x.id === c.id);
     if (i >= 0) categories[i] = c;
     else categories.push(c);
@@ -1052,10 +1125,10 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
   integration_status: () => ({
     hostPath: "C:\\Program Files\\Prism\\prism-native-host.exe",
     extensionConnected: mockExtSeen > 0,
-    extensionVersion: mockExtSeen > 0 ? (demoParam("oldext") ? "1.0.0" : "1.2.3") : null,
+    extensionVersion: mockExtSeen > 0 ? (demoParam("oldext") ? "1.0.0" : "1.2.11") : null,
     extensionInstallType: mockExtSeen > 0 ? (demoParam("exttype") ?? (mockExtFromStore ? "normal" : "development")) : null,
     extensionOutdated: mockExtSeen > 0 && !!demoParam("oldext") && !["normal", "admin"].includes(demoParam("exttype") ?? ""),
-    appVersion: "1.2.3",
+    appVersion: "1.2.11",
     lastSeen: mockExtSeen || null,
     browsers: (
       [
@@ -1068,6 +1141,7 @@ const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
         ["helium", "Helium", false, false],
         ["chromium", "Chromium", false, false],
         ["zen", "Zen Browser", true, false],
+        ["waterfox", "Waterfox", false, false],
       ] as const
     ).map(([browser, name, installed, registered]) => ({ browser, name, installed, supported: true, registered, pointsToThisHost: registered, manifestPath: null })),
   }),

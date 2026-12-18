@@ -9,15 +9,24 @@
 // English plural forms. `i18n.test.ts` checks that every catalog covers every key the code uses.
 
 import { createElement, Fragment, type ReactNode } from "react";
+import type { Calendar } from "./types";
 import ar from "../locales/ar.json";
+import bn from "../locales/bn.json";
 import cs from "../locales/cs.json";
 import de from "../locales/de.json";
+import el from "../locales/el.json";
 import en from "../locales/en.json";
 import es from "../locales/es.json";
+import fa from "../locales/fa.json";
 import fr from "../locales/fr.json";
+import hy from "../locales/hy.json";
 import id from "../locales/id.json";
 import it from "../locales/it.json";
+import ja from "../locales/ja.json";
+import pt from "../locales/pt.json";
+import ru from "../locales/ru.json";
 import turkish from "../locales/tr.json";
+import vi from "../locales/vi.json";
 import zh from "../locales/zh.json";
 
 export type PluralEntry = Partial<Record<Intl.LDMLPluralRule, string>>;
@@ -26,25 +35,34 @@ export type Catalog = Record<string, string | PluralEntry>;
 /** Languages in the Language setting, each named in itself. */
 export const LANGUAGES = [
   { code: "en", name: "English" },
+  { code: "bn", name: "বাংলা" },
   { code: "cs", name: "Čeština" },
   { code: "de", name: "Deutsch" },
+  { code: "el", name: "Ελληνικά" },
   { code: "es", name: "Español" },
   { code: "fr", name: "Français" },
+  { code: "hy", name: "Հայերեն" },
   { code: "id", name: "Bahasa Indonesia" },
   { code: "it", name: "Italiano" },
+  { code: "ja", name: "日本語" },
+  { code: "pt", name: "Português (Brasil)" },
+  { code: "ru", name: "Русский" },
   { code: "tr", name: "Türkçe" },
+  { code: "vi", name: "Tiếng Việt" },
   { code: "zh", name: "简体中文" },
   { code: "ar", name: "العربية" },
+  { code: "fa", name: "فارسی" },
 ] as const;
 
 export type Language = (typeof LANGUAGES)[number]["code"];
 
-export const CATALOGS: Record<Language, Catalog> = { en, cs, de, es, fr, id, it, tr: turkish, zh, ar };
+export const CATALOGS: Record<Language, Catalog> = { en, bn, cs, de, el, es, fr, hy, id, it, ja, pt, ru, tr: turkish, vi, zh, ar, fa };
 
 /** Languages written right to left: the whole layout mirrors (`<html dir="rtl">`). */
-const RTL: readonly Language[] = ["ar"];
+const RTL: readonly Language[] = ["ar", "fa"];
 
 let current: Language = "en";
+let calendar: Calendar = "jalali";
 let plurals = new Intl.PluralRules("en");
 
 /** The language to use for a setting value ("" = the system's language, else English). */
@@ -85,9 +103,21 @@ export function getLanguage(): Language {
   return current;
 }
 
+/** Switches the calendar preference used when the UI language is Persian. */
+export function setCalendar(setting: Calendar | undefined): Calendar {
+  calendar = setting === "gregorian" ? "gregorian" : "jalali";
+  return calendar;
+}
+
+/** Whether dates and date pickers should use the Solar Hijri (Jalali) calendar. */
+export function isJalaliCalendar(): boolean {
+  return current === "fa" && calendar === "jalali";
+}
+
 /** Locale for dates and times: the UI language, with Western digits like the rest of the UI. */
 export function getLocale(): string {
-  return current === "ar" ? "ar-u-nu-latn" : current;
+  if (current === "fa") return `fa-u-ca-${calendar === "gregorian" ? "gregory" : "persian"}-nu-latn`;
+  return current === "ar" || current === "bn" ? `${current}-u-nu-latn` : current;
 }
 
 type Vars = Record<string, string | number>;

@@ -178,6 +178,45 @@ async fn no_range_server_uses_single_connection() {
     assert_eq!(p.size, Some(size));
 }
 
+/// #336: a server that honours a range only from byte 0 (Bandcamp) answers every later part
+/// with the whole file. The download used to retry those parts forever; it now starts over
+/// once with one connection and finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_ranging_only_from_the_start_finishes_in_one_piece() {
+    let srv = default_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 20 * MIB + 3;
+    let h = engine().start(
+        request(
+            &srv.url(&format!(
+                "/file/bc.zip?size={size}&seed=12&ranges_from_zero=1"
+            )),
+            dir.path(),
+            8,
+        ),
+        None,
+        vec![],
+    );
+    let events = collect_events(&h);
+    let done = wait(&h, 90).await.unwrap();
+    assert_eq!(sha256_file(&done.path), expected_sha256(12, size));
+    assert_eq!(done.path.file_name().unwrap(), "bc.zip");
+    assert!(!h.snapshot().resumable);
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, DownloadEvent::Restarted { .. }))
+    );
+    // No part file is left behind.
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("bc.zip")]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_range_server_restarts_after_drop() {
     let srv = default_server().await;
@@ -293,6 +332,66 @@ async fn expired_signed_redirect_target_falls_back_to_original_url() {
     assert!(
         srv.stats().requests_to("/redirect/1") >= 2,
         "should have re-resolved the redirect"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_expires_in_minutes_is_read_in_one_request() {
+    // #199: itch.io's signed links expire a minute after the click. The extra connections (and
+    // the next requests of the first one) were refused, and the download stopped at 15%. Here
+    // the link refuses every request after 400 ms; the file takes a few seconds.
+    let srv = default_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 4 * MIB;
+    let path = "/expiring/itch.zip";
+    let mut req = request(
+        &srv.url(&format!(
+            "{path}?size={size}&seed=21&throttle=1M&ttl_ms=400&X-Amz-Expires=60&X-Amz-Signature=ab"
+        )),
+        dir.path(),
+        8,
+    );
+    req.max_request_size = Some(512 * 1024);
+    let done = wait(&engine().start(req, None, vec![]), 60).await.unwrap();
+    assert_eq!(sha256_file(&done.path), expected_sha256(21, size));
+    assert_eq!(
+        srv.stats().requests_to(path),
+        1,
+        "one request, like a browser"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_uploads_of_the_same_file_are_one_file() {
+    // #201: Microsoft's CDN serves the .NET installers from two uploads of them, with their own
+    // ETags; each answer carries the same hash of the whole file, so it's the same file.
+    let srv = default_server().await;
+    let size = 8 * MIB;
+    let dir = tempfile::tempdir().unwrap();
+    let url = srv.url(&format!(
+        "/file/dotnet.exe?size={size}&seed=23&copies=2&md5=1&throttle=8M"
+    ));
+    let done = wait(
+        &engine().start(request(&url, dir.path(), 4), None, vec![]),
+        60,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sha256_file(&done.path), expected_sha256(23, size));
+
+    // Without that hash, a different ETag still means the file changed.
+    let dir = tempfile::tempdir().unwrap();
+    let url = srv.url(&format!(
+        "/file/other.exe?size={size}&seed=23&copies=2&throttle=8M"
+    ));
+    assert_eq!(
+        wait(
+            &engine().start(request(&url, dir.path(), 4), None, vec![]),
+            60
+        )
+        .await
+        .unwrap_err(),
+        EngineError::ValidatorMismatch
     );
 }
 
@@ -915,6 +1014,117 @@ async fn global_and_queue_limiters_apply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_gzipped_against_identity_is_saved_decoded() {
+    // #290: S3 sends a stored-gzipped installer with `Content-Encoding: gzip` though the engine
+    // asks for `identity`. The ranges count the gzipped bytes; the saved file is the installer.
+    use std::io::Write;
+    let srv = default_server().await;
+    let original = expected_bytes(31, 0..4 * MIB);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(&original).unwrap();
+    let gzipped = gz.finish().unwrap();
+    assert!(
+        gzipped.len() as u64 > 2 * MIB,
+        "big enough for several connections"
+    );
+    srv.put_blob(
+        "OverwolfInstaller.exe",
+        gzipped.clone(),
+        "application/octet-stream",
+    );
+    srv.put_blob("kernel.tar.gz", gzipped.clone(), "application/x-gzip");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = request(
+        &srv.url("/blob/OverwolfInstaller.exe?encoding=gzip"),
+        dir.path(),
+        4,
+    );
+    req.checksum = Some(ExpectedChecksum {
+        algo: ChecksumAlgo::Sha256,
+        hex: prism_testserver::sha256_hex(&original),
+    });
+    let h = engine().start(req, None, vec![]);
+    let done = wait(&h, 60).await.unwrap();
+    assert_eq!(done.size, original.len() as u64);
+    assert_eq!(done.checksum_ok, Some(true));
+    assert_eq!(std::fs::read(&done.path).unwrap(), original);
+    assert!(
+        srv.stats()
+            .requests
+            .iter()
+            .filter(|r| r.range.is_some())
+            .count()
+            >= 2,
+        "the gzipped bytes still came over ranges"
+    );
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        ["OverwolfInstaller.exe"],
+        "no part or temporary file left"
+    );
+
+    // A .gz archive stays an archive, as in a browser.
+    let dir = tempfile::tempdir().unwrap();
+    let done = wait(
+        &engine().start(
+            request(&srv.url("/blob/kernel.tar.gz?encoding=gzip"), dir.path(), 4),
+            None,
+            vec![],
+        ),
+        60,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&done.path).unwrap(), gzipped);
+
+    // A server that says gzip but sends plain bytes: kept as sent.
+    srv.put_blob("plain.exe", original.clone(), "application/octet-stream");
+    let dir = tempfile::tempdir().unwrap();
+    let done = wait(
+        &engine().start(
+            request(&srv.url("/blob/plain.exe?encoding=gzip"), dir.path(), 4),
+            None,
+            vec![],
+        ),
+        60,
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&done.path).unwrap(), original);
+
+    // The gzip mark, but cut off: the download fails instead of saving a broken file.
+    let mut broken = gzipped.clone();
+    broken.truncate(gzipped.len() / 2);
+    srv.put_blob("broken.exe", broken, "application/octet-stream");
+    let dir = tempfile::tempdir().unwrap();
+    let err = wait(
+        &engine().start(
+            request(&srv.url("/blob/broken.exe?encoding=gzip"), dir.path(), 4),
+            None,
+            vec![],
+        ),
+        60,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.user_message().contains("gzip"), "{err}");
+    assert!(!dir.path().join("broken.exe").exists());
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.ends_with(".decoded")),
+        "no decoded copy left: {names:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checksum_verification() {
     let srv = default_server().await;
     let size = 2 * MIB;
@@ -949,6 +1159,72 @@ async fn checksum_verification() {
         }
         other => panic!("unexpected {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_checksum_cannot_replace_an_existing_file() {
+    let srv = default_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("keep.bin");
+    std::fs::write(&target, b"previous verified file").unwrap();
+    let mut req = request(&srv.url("/file/keep.bin?size=1024&seed=23"), dir.path(), 2);
+    req.destination.conflict = ConflictPolicy::Overwrite;
+    req.checksum = Some(ExpectedChecksum {
+        algo: ChecksumAlgo::Sha256,
+        hex: "00".repeat(32),
+    });
+    let error = wait(&engine().start(req, None, vec![]), 10)
+        .await
+        .unwrap_err();
+    assert_eq!(std::fs::read(&target).unwrap(), b"previous verified file");
+    match error {
+        EngineError::ChecksumMismatch { path, .. } => {
+            assert_ne!(path, target);
+            assert!(path.exists(), "unverified bytes are kept for inspection");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn malformed_partial_answers_fail_after_one_plain_request() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            seen.fetch_add(1, Ordering::Relaxed);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content
+Content-Range: bytes nonsense
+Content-Length: 1
+Connection: close
+
+x",
+                )
+                .await;
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let req = request(&format!("http://{address}/bad.bin"), dir.path(), 1);
+    let result = tokio::time::timeout(Duration::from_secs(5), engine().probe(&req)).await;
+    server.abort();
+    assert_eq!(
+        result
+            .expect("the probe must not loop forever")
+            .unwrap_err(),
+        EngineError::RangeNotSupported
+    );
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1297,4 +1573,189 @@ async fn remote_file_reads_parts_and_continues_where_it_stopped() {
         changing.read(10, 10).await.unwrap_err(),
         EngineError::ValidatorMismatch
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_origin_redirect_strips_cookie_and_auth() {
+    init_tracing();
+    let origin = default_server().await;
+    let cdn = default_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 2 * MIB;
+    let target = cdn.url(&format!("/file/cdn.bin?size={size}&seed=31"));
+    let enc: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+    let mut req = request(
+        &origin.url(&format!("/redirect/1?code=302&to={enc}")),
+        dir.path(),
+        4,
+    );
+    req.cookies = Some("sid=secret".into());
+    req.auth = Some(Credentials {
+        username: "u".into(),
+        password: "p".into(),
+        scheme: AuthScheme::Basic,
+    });
+    let done = wait(&engine().start(req, None, vec![]), 60).await.unwrap();
+    assert_eq!(sha256_file(&done.path), expected_sha256(31, size));
+
+    let cdn_stats = cdn.stats();
+    assert!(!cdn_stats.requests.is_empty());
+    for r in &cdn_stats.requests {
+        assert_eq!(r.cookie, None, "cross-origin redirect leaked Cookie: {r:?}");
+        assert!(
+            !r.authorization,
+            "cross-origin redirect leaked Authorization: {r:?}"
+        );
+    }
+}
+
+/// A finished download carries the Mark of the Web, with the URL it finally came from after the
+/// redirect and the page that linked it, so Windows checks it like a browser download.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_download_carries_the_mark_of_the_web() {
+    let origin = default_server().await;
+    let cdn = default_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 256 * 1024;
+    let target = cdn.url(&format!("/file/setup.exe?size={size}&seed=41"));
+    let enc: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+    let mut req = request(
+        &origin.url(&format!("/redirect/1?code=302&to={enc}")),
+        dir.path(),
+        2,
+    );
+    req.referer = Some("https://example.com/downloads".into());
+    let done = wait(&engine().start(req, None, vec![]), 60).await.unwrap();
+    assert_eq!(sha256_file(&done.path), expected_sha256(41, size));
+
+    let mut stream = done.path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let mark = std::fs::read_to_string(&stream).expect("Zone.Identifier stream");
+    assert_eq!(
+        mark,
+        format!(
+            "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/downloads\r\nHostUrl={target}\r\n"
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_size_falls_back_after_a_reset() {
+    init_tracing();
+    let srv = default_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    // Every response is cut after 6 MiB: a request sized past that is reset mid-way.
+    let size = 40 * MIB;
+    let h = engine().start(
+        request(
+            &srv.url(&format!("/file/d.bin?size={size}&seed=7&drop_after=6M")),
+            dir.path(),
+            1,
+        ),
+        None,
+        vec![],
+    );
+    let done = wait(&h, 60).await.unwrap();
+    assert_eq!(
+        std::fs::read(&done.path).unwrap(),
+        expected_bytes(7, 0..size)
+    );
+    let lens: Vec<u64> = srv
+        .stats()
+        .requests
+        .iter()
+        .filter_map(|r| r.range.as_deref())
+        .filter(|r| *r != "bytes=0-0")
+        .map(|v| {
+            let (a, b) = v.trim_start_matches("bytes=").split_once('-').unwrap();
+            let b: u64 = if b.is_empty() {
+                size - 1
+            } else {
+                b.parse().unwrap()
+            };
+            b + 1 - a.parse::<u64>().unwrap()
+        })
+        .collect();
+    // After each request that was reset, the next one starts over from the minimum.
+    let resets: Vec<_> = lens.windows(2).filter(|w| w[0] > 6 * MIB).collect();
+    assert!(!resets.is_empty(), "{lens:?}");
+    assert!(resets.iter().all(|w| w[1] <= 4 * MIB), "{lens:?}");
+}
+
+/// A server that hangs up on anything that calls itself Chrome (#402): the download goes on under
+/// Prism's own name, for every request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_hangs_up_on_a_browser_name_is_asked_as_prism() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    init_tracing();
+    let size = 3 * MIB;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refused = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = refused.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let count = count.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        let mut b = [0u8; 1];
+                        if s.read_exact(&mut b).await.is_err() {
+                            return;
+                        }
+                        head.push(b[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    if head.contains("chrome/") {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    assert!(head.contains("user-agent: prism/"), "{head}");
+                    let range = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("range: bytes="))
+                        .and_then(|r| r.split_once('-'))
+                        .map(|(a, b)| {
+                            (
+                                a.parse::<u64>().unwrap(),
+                                b.trim().parse::<u64>().map_or(size, |b| (b + 1).min(size)),
+                            )
+                        });
+                    let (a, b) = range.unwrap_or((0, size));
+                    let status = match range {
+                        Some(_) => format!(
+                            "206 Partial Content\r\nContent-Range: bytes {a}-{}/{size}",
+                            b - 1
+                        ),
+                        None => "200 OK".to_string(),
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"x\"\r\nAccept-Ranges: bytes\r\n\r\n",
+                        b - a
+                    );
+                    if s.write_all(reply.as_bytes()).await.is_err()
+                        || s.write_all(&expected_bytes(5, a..b)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = request(&format!("http://{addr}/font.zip"), dir.path(), 4);
+    req.user_agent =
+        Some("Mozilla/5.0 (X11) AppleWebKit/537.36 Chrome/141.0.0.0 Safari/537.36".into());
+    let h = engine().start(req, None, vec![]);
+    let done = wait(&h, 30).await.unwrap();
+    assert_eq!(
+        std::fs::read(&done.path).unwrap(),
+        expected_bytes(5, 0..size)
+    );
+    assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

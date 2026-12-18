@@ -1,17 +1,18 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { IconButton } from "../components/IconButton";
 import { useItemDetails } from "../components/useItemDetails";
-import { ConnectionLanes, FileMap, SpeedChart } from "../components/Visuals";
+import { ConnectionLanes, FileMap, PeerLanes, PieceMap, SpeedChart } from "../components/Visuals";
 import { Icon } from "../design/icons";
 import { actions } from "../lib/actions";
 import { formatBytes, formatClock, formatDate, formatDuration, formatSpeed } from "../lib/format";
 import { t, tk } from "../lib/i18n";
 import { fullPath } from "../lib/paths";
-import { progressOf, statusView } from "../lib/present";
+import { displayName, progressOf, statusView } from "../lib/present";
 import { Ring } from "../lib/ring";
-import { useApp } from "../lib/store";
+import { useApp, useCategoriesShown } from "../lib/store";
 import type { ItemDetails } from "../lib/types";
-import { useUi } from "../lib/ui";
+import { openUrl } from "../lib/links";
+import { attempt, useUi } from "../lib/ui";
 import { formatRange, ltr } from "../lib/videoPart";
 import { copyText } from "../lib/win";
 
@@ -54,13 +55,20 @@ export function BottomPane() {
       <div className="pane__tabs" role="tablist">
         {TABS.map((x) => (
           <button key={x.id} type="button" role="tab" aria-selected={tab === x.id} className={`pane__tab${tab === x.id ? " on" : ""}`} onClick={() => useUi.getState().setBottom({ bottomTab: x.id })}>
-            {t(x.label)}
+            {x.id === "connections" && item.kind === "torrent" ? t("Peers") : t(x.label)}
           </button>
         ))}
         <span className="spacer" />
         <span className="pane__file">
           <span className="ellipsis">{item.fileName}</span>
-          {details?.segments.length ? <span className="badge badge--accent">{t("{count} conn", { count: details.segments.filter((s) => s.state === "active").length })}</span> : null}
+          {details?.torrent ? (
+            <span className="badge badge--accent">
+              {t("Peers")} {details.torrent.peers.length}
+              {(details.torrent.known ?? 0) > details.torrent.peers.length ? ` (${details.torrent.known})` : ""}
+            </span>
+          ) : details?.segments.length ? (
+            <span className="badge badge--accent">{t("{count} conn", { count: details.segments.filter((s) => s.state === "active").length })}</span>
+          ) : null}
         </span>
         <IconButton icon="external" size={15} label={t("Open details window")} onClick={() => actions.details(item.id)} />
         <IconButton icon="chevron-down" size={15} label={t("Hide pane")} onClick={() => useUi.getState().setBottom({ bottomOpen: false })} />
@@ -81,6 +89,20 @@ export function BottomPane() {
 function ConnectionsTab({ details, done }: { details: ItemDetails | null; done: boolean }) {
   if (done) return <p className="pane__hint">{t("Download complete — no open connections.")}</p>;
   if (!details) return <p className="pane__hint">{t("Loading…")}</p>;
+  // A torrent has no segments: its pieces come from many peers at once (#176).
+  if (details.item.kind === "torrent") {
+    const pieces = details.torrent?.pieces;
+    return (
+      <div className="pane__conn">
+        <div className="pane__map">
+          <span>{t("File map")}</span>
+          <PieceMap pieces={pieces} />
+          <span className="tnum">{pieces ? t("Pieces {done} / {total}", { done: pieces.done, total: pieces.total }) : "—"}</span>
+        </div>
+        <PeerLanes peers={details.torrent?.peers ?? []} max={24} />
+      </div>
+    );
+  }
   const size = details.item.size ?? 0;
   const unit = details.item.kind === "hls" || details.item.kind === "dash" ? "segments" : "bytes";
   return (
@@ -139,34 +161,52 @@ function InfoTab({ id }: { id: string }) {
   const progress = useApp((s) => s.progress[id]);
   const cat = useApp((s) => s.categories.find((c) => c.id === item?.category)?.name);
   const queue = useApp((s) => s.queues.find((q) => q.id === item?.queueId)?.name);
+  const showCats = useCategoriesShown();
   if (!item) return null;
   const p = progressOf(item, progress);
-  const rows: [string, ReactNode, string?][] = [
-    [t("Address"), item.url, item.url],
+  // [label, value, text to copy, the value is a web page to open (#224)]
+  // A file from another device (Prism Send) has no address, resume or queue of its own.
+  const received = item.kind === "received";
+  const took = !received && item.finishedAt && item.lastTryAt ? (item.finishedAt - item.lastTryAt) / 1000 : 0;
+  const rows: [string, ReactNode, string?, boolean?][] = [
+    ...(received ? ([[t("Received from"), item.media?.title ?? "—"]] as [string, ReactNode][]) : ([[t("Address"), item.url, item.url]] as [string, ReactNode, string][])),
     ...(item.finalUrl && item.finalUrl !== item.url ? ([[t("Final address"), item.finalUrl, item.finalUrl]] as [string, ReactNode, string][]) : []),
+    // The page the download came from (#224).
+    ...(item.referer && item.referer !== item.url ? ([[t("Source page"), item.referer, item.referer, true]] as [string, ReactNode, string, boolean][]) : []),
     [t("Saved to"), fullPath(item.saveDir, item.fileName), fullPath(item.saveDir, item.fileName)],
     ...(item.media?.section
       ? ([[t("Part of the video"), `${ltr(formatRange(item.media.section))} · ${formatClock(item.media.section.end - item.media.section.start)}`]] as [string, ReactNode][])
       : []),
     [t("Status"), statusView(item, progress).detail],
     [t("Size"), t("{done} of {total}", { done: formatBytes(p.done), total: formatBytes(p.total) })],
-    [t("Resume"), item.resumable === false ? t("Not supported — restarts from zero") : item.resumable ? t("Supported") : t("Unknown")],
-    [t("Category"), cat ?? item.category],
-    [t("Queue"), queue ?? "—"],
-    [t("Connections"), String(item.connections)],
-    [t("Speed limit"), item.speedLimit ? `${formatBytes(item.speedLimit)}/s` : t("None")],
+    ...(received ? [] : ([[t("Resume"), item.resumable === false ? t("Not supported — restarts from zero") : item.resumable ? t("Supported") : t("Unknown")]] as [string, ReactNode][])),
+    ...(showCats ? ([[t("Category"), displayName(cat ?? item.category)]] as [string, ReactNode][]) : []),
+    ...(received
+      ? []
+      : ([
+          [t("Queue"), queue ? displayName(queue) : "—"],
+          [t("Connections"), String(item.connections)],
+          [t("Speed limit"), item.speedLimit ? `${formatBytes(item.speedLimit)}/s` : t("None")],
+        ] as [string, ReactNode][])),
     [t("Added"), formatDate(item.addedAt)],
     [t("Finished"), formatDate(item.finishedAt)],
+    // Counted from when it was last started, as in the Download complete window (#404).
+    ...(took > 0 ? ([[t("Download time"), formatDuration(took)]] as [string, ReactNode][]) : []),
     [t("Checksum"), item.checksum || "—"],
     ...(item.description ? ([[t("Description"), item.description]] as [string, ReactNode][]) : []),
   ];
   return (
     <dl className="kv">
-      {rows.map(([k, v, copy]) => (
+      {rows.map(([k, v, copy, page]) => (
         <div key={k} className="kv__row">
           <dt>{k}</dt>
           <dd className={copy ? "t-mono selectable" : "selectable"}>
             {v}
+            {page && copy && /^https?:\/\//i.test(copy) && (
+              <button type="button" className="kv__copy" aria-label={t("Open in browser")} data-tip={t("Open in browser")} onClick={() => void attempt(openUrl(copy))}>
+                <Icon name="external" size={13} />
+              </button>
+            )}
             {copy && (
               <button type="button" className="kv__copy" aria-label={t("Copy {field}", { field: k })} data-tip={t("Copy")} onClick={() => void copyText(copy)}>
                 <Icon name="copy" size={13} />

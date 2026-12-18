@@ -43,8 +43,11 @@ export function statusView(item: DownloadItem, progress?: Progress | null): Stat
 }
 
 /** Title-row status filter, applied on top of the sidebar view. */
-export function matchesFilter(status: Status, filter: "all" | "active" | "queued" | "completed" | "failed"): boolean {
+export function matchesFilter(status: Status, filter: "all" | "active" | "queued" | "completed" | "failed" | "missing"): boolean {
   switch (filter) {
+    case "missing":
+      // Finished downloads whose file is gone (#225): decided by the file check, see `listIds`.
+      return false;
     case "all":
       return true;
     case "active":
@@ -80,6 +83,11 @@ export const isStreamableFile = (path: string) => {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
   return STREAMABLE_EXTS.includes(ext);
 };
+/** Use the saved rate as a starting point even when the global limiter is off (#346). */
+export function toggledSpeedLimit(on: boolean, savedRate?: number): number {
+  if (!on) return 0;
+  return savedRate || 2 * 1024 * 1024;
+}
 
 /** Done bytes, total and 0..1 fraction (null when the size is unknown). A part of a video being
  *  cut has no size until it's done; its share done comes with the progress instead. */
@@ -166,7 +174,34 @@ export function categoryForFiles(files: { path: string; size: number }[], catego
   return match?.id ?? "other";
 }
 
-export function categoryIcon(c: Pick<Category, "id" | "builtin">): IconName {
+/** Icons a category can be given in its dialog (#188), from Prism's own set. */
+export const CATEGORY_ICON_CHOICES: IconName[] = [
+  "custom-folder",
+  "video",
+  "music",
+  "images",
+  "documents",
+  "file-pdf",
+  "compressed",
+  "programs",
+  "file-exe",
+  "disk-image",
+  "file-code",
+  "file-font",
+  "torrent",
+  "model",
+  "subtitle",
+  "hard-drive",
+  "globe",
+  "star",
+  "tag",
+  "other",
+];
+
+/** A category's icon: the one picked for it (#188), else its built-in one, else a folder. The
+ *  core stores built-in categories' icons as "cat-…" names, which aren't picks. */
+export function categoryIcon(c: Pick<Category, "id" | "builtin"> & { icon?: string }): IconName {
+  if (c.icon && c.icon !== "custom-folder" && (CATEGORY_ICON_CHOICES as string[]).includes(c.icon)) return c.icon as IconName;
   return CATEGORY_ICONS[c.id] ?? "custom-folder";
 }
 

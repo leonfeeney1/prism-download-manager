@@ -7,13 +7,14 @@
 //! transactions so a power loss leaves either the old or the new state.
 
 use crate::model::*;
+use crate::stats::{StatEntry, Statistics, TOP_HOSTS, Total};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::{Path, PathBuf};
 
 pub type DbResult<T> = Result<T, rusqlite::Error>;
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -47,11 +48,25 @@ impl Db {
         let db = Self {
             conn: Mutex::new(conn),
         };
-        db.migrate()?;
+        if db.migrate()? {
+            db.count_finished_downloads()?;
+        }
         Ok(db)
     }
 
-    fn migrate(&self) -> DbResult<()> {
+    /// New statistics start with the finished downloads that are in the list (and the trash).
+    fn count_finished_downloads(&self) -> DbResult<()> {
+        let entries: Vec<StatEntry> = self
+            .downloads()?
+            .iter()
+            .filter(|d| d.status == Status::Completed)
+            .map(StatEntry::of)
+            .collect();
+        self.add_stats(&entries)
+    }
+
+    /// Updates the tables to this version. True when the statistics table is new.
+    fn migrate(&self) -> DbResult<bool> {
         let conn = self.conn.lock();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
@@ -95,36 +110,132 @@ impl Db {
                 COMMIT;",
             )?;
         }
-        if version < 2 {
-            // Auto-extract status for finished downloads (v1 tables lack it).
-            conn.execute_batch(
-                "ALTER TABLE downloads ADD COLUMN extracted_dir TEXT;
-                 ALTER TABLE downloads ADD COLUMN extract_error TEXT;",
-            )?;
-        }
-        if version < 3 {
-            // LAN sharing flag for finished downloads (v2 tables lack it).
-            conn.execute_batch(
+        // Fork columns (auto-extract, LAN sharing, subtitle note, dead-link check) and
+        // upstream's "Keep in list" (#217), all checked by name, not by version: a database
+        // from either line may carry the other's version number without its columns.
+        for (name, ddl) in [
+            ("extracted_dir", "ALTER TABLE downloads ADD COLUMN extracted_dir TEXT;"),
+            ("extract_error", "ALTER TABLE downloads ADD COLUMN extract_error TEXT;"),
+            (
+                "lan_shared",
                 "ALTER TABLE downloads ADD COLUMN lan_shared INTEGER NOT NULL DEFAULT 0;",
-            )?;
+            ),
+            ("subtitle_note", "ALTER TABLE downloads ADD COLUMN subtitle_note TEXT;"),
+            ("link_status", "ALTER TABLE downloads ADD COLUMN link_status TEXT;"),
+            (
+                "link_checked_at",
+                "ALTER TABLE downloads ADD COLUMN link_checked_at INTEGER;",
+            ),
+            (
+                "pinned",
+                "ALTER TABLE downloads ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+            ),
+        ] {
+            let has = conn
+                .prepare("SELECT 1 FROM pragma_table_info('downloads') WHERE name = ?1")?
+                .exists([name])?;
+            if !has {
+                conn.execute_batch(ddl)?;
+            }
         }
-        if version < 4 {
-            // Subtitle-translation note for finished videos (v3 tables lack it).
+        // Download statistics, totals per day, site and category (Settings › Statistics).
+        let has_stats = conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'stats'")?
+            .exists([])?;
+        if !has_stats {
             conn.execute_batch(
-                "ALTER TABLE downloads ADD COLUMN subtitle_note TEXT;",
-            )?;
-        }
-        if version < 5 {
-            // Dead-link check outcome for queued downloads (v4 tables lack it).
-            conn.execute_batch(
-                "ALTER TABLE downloads ADD COLUMN link_status TEXT;
-                 ALTER TABLE downloads ADD COLUMN link_checked_at INTEGER;",
+                "CREATE TABLE stats (
+                    day TEXT NOT NULL, host TEXT NOT NULL, category TEXT NOT NULL,
+                    files INTEGER NOT NULL, bytes INTEGER NOT NULL,
+                    PRIMARY KEY (day, host, category));",
             )?;
         }
         conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )?;
+        Ok(!has_stats)
+    }
+
+    // ----- statistics -----------------------------------------------------------------------
+
+    /// Counts finished downloads into the statistics.
+    pub fn add_stats(&self, entries: &[StatEntry]) -> DbResult<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut add = tx.prepare(
+                "INSERT INTO stats(day, host, category, files, bytes) VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(day, host, category)
+                 DO UPDATE SET files = files + 1, bytes = bytes + excluded.bytes",
+            )?;
+            for e in entries {
+                let bytes = i64::try_from(e.bytes).unwrap_or(i64::MAX);
+                add.execute(params![e.day, e.host, e.category, bytes])?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn statistics(&self) -> DbResult<Statistics> {
+        self.statistics_excluding(&[])
+    }
+
+    /// The statistics without the sites in `hidden` and their subdomains (PR #380). They are
+    /// left out before grouping and ranking, so every total counts the same downloads; their
+    /// history stays and comes back when a site is taken off the list.
+    pub(crate) fn statistics_excluding(&self, hidden: &[String]) -> DbResult<Statistics> {
+        let sites = serde_json::to_string(hidden)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let conn = self.conn.lock();
+        let totals = |sql: &str| -> DbResult<Vec<Total>> {
+            // A leading dot on both sides matches the site itself and whole subdomains only.
+            // The list is bound as one JSON array, so no part of a site name is read as SQL.
+            let mut stmt = conn.prepare(&format!(
+                "WITH visible AS (
+                    SELECT * FROM stats WHERE ?1 = '[]' OR NOT EXISTS (
+                        SELECT 1 FROM json_each(?1) AS site
+                        WHERE site.value <> '' AND
+                            substr('.' || rtrim(host, '.'), -length(site.value) - 1)
+                            = '.' || site.value COLLATE NOCASE
+                    )
+                 ) {sql}"
+            ))?;
+            stmt.query_map([&sites], |r| {
+                Ok(Total {
+                    key: r.get(0)?,
+                    files: r.get::<_, i64>(1)?.max(0) as u64,
+                    bytes: r.get::<_, i64>(2)?.max(0) as u64,
+                })
+            })?
+            .collect()
+        };
+        let days =
+            totals("SELECT day, SUM(files), SUM(bytes) FROM visible GROUP BY day ORDER BY day")?;
+        let hosts = totals(&format!(
+            "SELECT host, SUM(files), SUM(bytes) FROM visible GROUP BY host
+             ORDER BY SUM(bytes) DESC, host LIMIT {TOP_HOSTS}"
+        ))?;
+        let categories = totals(
+            "SELECT category, SUM(files), SUM(bytes) FROM visible GROUP BY category
+             ORDER BY SUM(bytes) DESC, category",
+        )?;
+        let total = Total {
+            key: String::new(),
+            files: days.iter().map(|d| d.files).sum(),
+            bytes: days.iter().map(|d| d.bytes).sum(),
+        };
+        Ok(Statistics {
+            days,
+            hosts,
+            categories,
+            total,
+        })
+    }
+
+    /// Settings › Statistics › Clear: they count again from now on.
+    pub fn clear_stats(&self) -> DbResult<()> {
+        self.conn.lock().execute("DELETE FROM stats", [])?;
         Ok(())
     }
 
@@ -349,15 +460,15 @@ impl Db {
 const DOWNLOAD_COLUMNS: &str = "id, kind, url, final_url, file_name, save_dir, size, downloaded, status, error,
     category, queue_id, description, referer, added_at, last_try_at, finished_at, resumable, connections,
     speed_limit, checksum, trashed, position, mirrors, grabber_project, request, resume, media,
-    extracted_dir, extract_error, lan_shared, subtitle_note, link_status, link_checked_at";
+    extracted_dir, extract_error, lan_shared, subtitle_note, link_status, link_checked_at, pinned";
 
 fn upsert_download_on(conn: &Connection, d: &DownloadItem) -> DbResult<()> {
     conn.execute(
         "INSERT INTO downloads(id, kind, url, final_url, file_name, save_dir, size, downloaded, status, error,
             category, queue_id, description, referer, added_at, last_try_at, finished_at, resumable, connections,
             speed_limit, checksum, trashed, position, mirrors, grabber_project, request, resume, media,
-            extracted_dir, extract_error, lan_shared, subtitle_note, link_status, link_checked_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34)
+            extracted_dir, extract_error, lan_shared, subtitle_note, link_status, link_checked_at, pinned)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35)
          ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, url=excluded.url, final_url=excluded.final_url,
             file_name=excluded.file_name, save_dir=excluded.save_dir, size=excluded.size,
             downloaded=excluded.downloaded, status=excluded.status, error=excluded.error,
@@ -369,7 +480,7 @@ fn upsert_download_on(conn: &Connection, d: &DownloadItem) -> DbResult<()> {
             resume=excluded.resume, media=excluded.media, extracted_dir=excluded.extracted_dir,
             extract_error=excluded.extract_error, lan_shared=excluded.lan_shared,
             subtitle_note=excluded.subtitle_note, link_status=excluded.link_status,
-            link_checked_at=excluded.link_checked_at",
+            link_checked_at=excluded.link_checked_at, pinned=excluded.pinned",
         params![
             d.id,
             d.kind.as_str(),
@@ -405,6 +516,7 @@ fn upsert_download_on(conn: &Connection, d: &DownloadItem) -> DbResult<()> {
             d.subtitle_note,
             d.link_status.map(|s| s.as_str()),
             d.link_checked_at.map(|t| t as i64),
+            d.pinned,
         ],
     )?;
     Ok(())
@@ -446,7 +558,31 @@ fn row_to_item(r: &Row<'_>) -> DbResult<DownloadItem> {
         subtitle_note: r.get(31)?,
         link_status: r.get::<_, Option<String>>(32)?.map(|s| LinkStatus::parse(&s)),
         link_checked_at: r.get::<_, Option<i64>>(33)?.map(|v| v as u64),
+        pinned: r.get(34)?,
     })
+}
+
+/// The settings saved in the database at `path`, read without opening it for writing and
+/// without anything else the core does on start. Linux needs one of them before the main window
+/// is created (#236). `None` when there is no database yet or it can't be read.
+pub fn saved_settings(path: &Path) -> Option<crate::settings::Settings> {
+    use rusqlite::OpenFlags;
+    if !path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(std::time::Duration::from_millis(500))
+        .ok()?;
+    let json: String = conn
+        .query_row("SELECT value FROM settings WHERE key='settings'", [], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    serde_json::from_str(&json).ok()
 }
 
 fn to_json<T: serde::Serialize>(v: &T) -> String {
@@ -496,6 +632,175 @@ mod tests {
         assert_eq!(loaded.extract_error, item.extract_error);
         db.delete_download("a").unwrap();
         assert!(db.downloads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_database_from_before_keep_in_list_opens_and_keeps_it() {
+        // #217 added a column. A database written by an older Prism (schema 1, no column) gets
+        // it; one where an older Prism ran again in between (column there, version 1) keeps it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prism.db");
+        {
+            let db = Db::open(&path).unwrap();
+            let conn = db.conn.lock();
+            conn.execute_batch(
+                "ALTER TABLE downloads DROP COLUMN pinned;
+                 UPDATE meta SET value='1' WHERE key='schema_version';",
+            )
+            .unwrap();
+        }
+        let item = DownloadItem {
+            id: "a".into(),
+            url: "https://example.com/f.zip".into(),
+            file_name: "f.zip".into(),
+            ..Default::default()
+        };
+        {
+            let db = Db::open(&path).unwrap();
+            assert!(!db.download("a").unwrap().is_some_and(|i| i.pinned));
+            db.upsert_download(&DownloadItem {
+                pinned: true,
+                ..item.clone()
+            })
+            .unwrap();
+            db.conn
+                .lock()
+                .execute_batch("UPDATE meta SET value='1' WHERE key='schema_version';")
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert!(db.download("a").unwrap().unwrap().pinned);
+    }
+
+    #[test]
+    fn settings_can_be_read_before_the_core_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prism.db");
+        // No database yet: nothing, and nothing is created.
+        assert!(super::saved_settings(&path).is_none());
+        assert!(!path.exists());
+        let mut settings = crate::settings::Settings::default();
+        settings.appearance.system_title_bar = true;
+        let db = Db::open(&path).unwrap();
+        db.set_setting("settings", &serde_json::to_string(&settings).unwrap())
+            .unwrap();
+        // While the core has it open (WAL), and after it closed it.
+        let read = super::saved_settings(&path).expect("settings while open");
+        assert!(read.appearance.system_title_bar);
+        drop(db);
+        let read = super::saved_settings(&path).expect("settings after closing");
+        assert!(read.appearance.system_title_bar);
+        // Settings that don't parse are no settings.
+        Db::open(&path)
+            .unwrap()
+            .set_setting("settings", "{not json")
+            .unwrap();
+        assert!(super::saved_settings(&path).is_none());
+    }
+
+    #[test]
+    fn statistics_count_finished_downloads_and_keep_them() {
+        // A database from before the statistics starts them with the finished downloads it has.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prism.db");
+        let finished = |id: &str, url: &str, size: u64, category: &str| DownloadItem {
+            id: id.into(),
+            url: url.into(),
+            file_name: format!("{id}.bin"),
+            category: category.into(),
+            size: Some(size),
+            downloaded: size,
+            status: Status::Completed,
+            finished_at: Some(now_ms()),
+            ..Default::default()
+        };
+        {
+            let db = Db::open(&path).unwrap();
+            db.upsert_download(&finished("a", "https://www.example.com/a", 100, "video"))
+                .unwrap();
+            db.upsert_download(&finished("b", "https://example.com/b", 50, "music"))
+                .unwrap();
+            db.upsert_download(&DownloadItem {
+                status: Status::Paused,
+                ..finished("c", "https://other.org/c", 70, "video")
+            })
+            .unwrap();
+            db.conn
+                .lock()
+                .execute_batch(
+                    "DROP TABLE stats; UPDATE meta SET value='2' WHERE key='schema_version';",
+                )
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let s = db.statistics().unwrap();
+        assert_eq!((s.total.files, s.total.bytes), (2, 150));
+        assert_eq!(s.days.len(), 1);
+        assert_eq!(s.hosts[0].key, "example.com");
+        assert_eq!(s.categories[0].key, "video");
+
+        // Counted once: opening it again doesn't add them again, removing them keeps them.
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.delete_download("a").unwrap();
+        db.add_stats(&[StatEntry::of(&finished(
+            "d",
+            "https://other.org/d",
+            25,
+            "video",
+        ))])
+        .unwrap();
+        let s = db.statistics().unwrap();
+        assert_eq!((s.total.files, s.total.bytes), (3, 175));
+        assert_eq!(s.hosts.len(), 2);
+        db.clear_stats().unwrap();
+        assert_eq!(db.statistics().unwrap(), Statistics::default());
+    }
+
+    #[test]
+    fn hidden_sites_are_filtered_before_ranking_without_erasing_history() {
+        let db = Db::open_in_memory().unwrap();
+        let entry = |day: &str, host: &str, category: &str, bytes| StatEntry {
+            day: day.into(),
+            host: host.into(),
+            category: category.into(),
+            bytes,
+        };
+        db.add_stats(&[
+            entry("2026-12-01", "example.com", "video", 500),
+            entry("2026-12-02", "a.cdn.EXAMPLE.com.", "music", 200),
+            entry("2026-12-02", "notexample.com", "music", 20),
+            entry("2026-12-02", "example.com.net", "music", 10),
+        ])
+        .unwrap();
+        let hidden = ["example.com".into()];
+        let s = db.statistics_excluding(&hidden).unwrap();
+        assert_eq!((s.total.files, s.total.bytes), (2, 30));
+        assert_eq!(s.days.len(), 1);
+        assert_eq!(s.days[0].key, "2026-12-02");
+        assert_eq!(s.categories.len(), 1);
+        assert_eq!(s.categories[0].key, "music");
+        assert_eq!(s.categories[0].bytes, 30);
+        assert_eq!(s.hosts[0].key, "notexample.com");
+        assert_eq!(s.hosts[1].key, "example.com.net");
+        let all = [
+            "example.com".into(),
+            "notexample.com".into(),
+            "example.com.net".into(),
+        ];
+        assert_eq!(
+            db.statistics_excluding(&all).unwrap(),
+            Statistics::default()
+        );
+
+        for i in 0..TOP_HOSTS {
+            db.add_stats(&[entry("2026-12-03", &format!("site{i}.org"), "music", 1)])
+                .unwrap();
+        }
+        let s = db.statistics_excluding(&hidden).unwrap();
+        assert_eq!(s.hosts.len(), TOP_HOSTS);
+        assert_eq!(s.hosts[0].key, "notexample.com");
+        assert_eq!(db.statistics().unwrap().total.bytes, 730 + TOP_HOSTS as u64);
     }
 
     #[test]

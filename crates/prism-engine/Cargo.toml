@@ -10,6 +10,8 @@ description = "Prism download engine: dynamic multi-segment HTTP(S)/FTP(S) downl
 default = []
 ## Experimental HTTP/3 (QUIC) support via reqwest. Requires `RUSTFLAGS="--cfg reqwest_unstable"`.
 http3 = ["reqwest/http3"]
+## Entry points for the fuzz targets in `fuzz/`. Not part of the public API.
+fuzzing = []
 
 [dependencies]
 tokio = { workspace = true }
@@ -42,6 +44,9 @@ dash-mpd-core = "0.1"
 aes = "0.8"
 cbc = { version = "0.1", features = ["std"] }
 if-addrs = "0.15.0"
+# Undoing a Content-Encoding a server applied although asked not to (#290).
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+chrono = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Storage_FileSystem"] }
@@ -55,3 +60,7 @@ tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 libunftp = { version = "0.23", default-features = false, features = ["ring"] }
 unftp-sbe-fs = "0.4"
+
+[lints.rust]
+# Proof harnesses run under Kani (`cargo kani`), which sets this cfg.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

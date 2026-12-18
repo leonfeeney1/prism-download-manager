@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { gridTemplate, resolveColumns, toggleColumn } from "./columns";
-import { bytesToBase64, categoryForFiles, extractUrls, fileVisual, isTorrentLink, looksLikeUrl, matchesFilter, middleTruncate, progressOf, statusView } from "./present";
+import { fitColumns, gridTemplate, minRowWidth, moveColumn, resizeEdge, resolveColumns, toggleColumn } from "./columns";
+import { bytesToBase64, categoryForFiles, extractUrls, fileVisual, isTorrentLink, looksLikeUrl, matchesFilter, middleTruncate, progressOf, statusView, toggledSpeedLimit } from "./present";
 import { Ring, smoothPath } from "./ring";
 import { hexDecode, hexEncode, parseRoute } from "./route";
-import { clickSelect, moveSelect } from "./selection";
+import { clickSelect, dragSelect, moveSelect } from "./selection";
 import { buildTree, nodeState } from "./tree";
 import type { DownloadItem } from "./types";
 
@@ -68,28 +68,94 @@ describe("selection", () => {
     expect(s.selection).toEqual(["b"]);
     expect(moveSelect([], s, "down")).toEqual({ selection: [], anchor: null });
   });
+  it("dragging across rows selects them (#208)", () => {
+    expect(dragSelect(order, [], 1, 3)).toEqual({ selection: ["b", "c", "d"], anchor: "b" });
+    // Upwards: the row under the pointer is the last one (keyboard moves go on from it).
+    expect(dragSelect(order, [], 3, 1)).toEqual({ selection: ["d", "c", "b"], anchor: "d" });
+    // Past either end of the list: up to its first or last row.
+    expect(dragSelect(order, [], 2, 99).selection).toEqual(["c", "d", "e"]);
+    expect(dragSelect(order, [], 2, -5).selection).toEqual(["c", "b", "a"]);
+    // With Ctrl: added to what was selected, nothing twice.
+    expect(dragSelect(order, ["a", "c"], 2, 3).selection).toEqual(["a", "c", "d"]);
+  });
 });
 
 describe("columns", () => {
-  it("keeps canonical order and always shows the name", () => {
-    expect(resolveColumns(["speed", "size"]).map((c) => c.key)).toEqual(["name", "size", "speed"]);
+  it("resizing moves only the dragged edge, taking room from the columns it moves towards", () => {
+    const cols = resolveColumns(["name", "size", "status", "progress"]);
+    const w = [300, 84, 150, 210]; // name (on screen), size, status, progress
+    // Status' edge: progress gives up what status gains, size stays.
+    expect(resizeEdge(cols, 2, w, 40)).toEqual({ size: 84, status: 190, progress: 170 });
+    // The name's edge: size gives up its 20 px above its minimum, then status the rest.
+    expect(resizeEdge(cols, 0, w, 50)).toEqual({ size: 64, status: 120, progress: 210 });
+    // Back to the left: size, then the name down to the room it keeps (220), give way to status.
+    expect(resizeEdge(cols, 1, w, -100)).toEqual({ size: 64, status: 250, progress: 210 });
+    // Never past every column's minimum: the edge stops.
+    expect(resizeEdge(cols, 2, w, 1000)).toEqual({ size: 84, status: 240, progress: 120 });
+  });
+  it("follows the saved order and always shows the name", () => {
+    expect(resolveColumns(["speed", "size"]).map((c) => c.key)).toEqual(["name", "speed", "size"]);
+    expect(resolveColumns(["size", "name", "size", "bogus", "eta"]).map((c) => c.key)).toEqual(["size", "name", "eta"]);
     expect(toggleColumn(["name", "size"], "eta")).toEqual(["name", "size", "eta"]);
     expect(toggleColumn(["name", "size"], "size")).toEqual(["name"]);
     expect(toggleColumn(["name"], "name")).toEqual(["name"]);
+  });
+  it("puts a returning column before the next one it precedes, and keeps a custom order", () => {
+    expect(toggleColumn(["name", "speed"], "size")).toEqual(["name", "size", "speed"]);
+    expect(toggleColumn(["speed", "name", "size"], "eta")).toEqual(["speed", "name", "size", "eta"]);
+    expect(toggleColumn(["speed", "name", "size"], "size")).toEqual(["speed", "name"]);
+  });
+  it("moves a column to where another one is", () => {
+    const order = ["name", "size", "status", "progress"];
+    expect(moveColumn(order, "name", "status")).toEqual(["size", "status", "name", "progress"]);
+    expect(moveColumn(order, "progress", "size")).toEqual(["name", "progress", "size", "status"]);
+    expect(moveColumn(order, "size", "size")).toEqual(order);
+    expect(moveColumn(order, "size", "eta")).toEqual(order);
   });
   it("builds the grid template with persisted widths and minimums", () => {
     const cols = resolveColumns(["name", "size", "speed"]);
     expect(gridTemplate(cols, { size: 40, speed: 120 })).toBe("36px minmax(160px, 1fr) 64px 120px 40px");
   });
+  it("fits the columns to the list's width instead of scrolling sideways", () => {
+    const cols = resolveColumns(undefined);
+    const keys = (r: { cols: { key: string }[] }) => r.cols.map((c) => c.key);
+    // Wide enough: nothing changes.
+    expect(fitColumns(cols, {}, 1400)).toEqual({ cols, widths: {} });
+    for (const width of [1100, 838, 700, 560, 480, 420]) {
+      const fit = fitColumns(cols, {}, width);
+      expect(minRowWidth(fit.cols, fit.widths), `at ${width}px`).toBeLessThanOrEqual(width);
+      expect(keys(fit)).toContain("name");
+      expect(keys(fit)).toContain("progress");
+    }
+    // A bit too narrow: columns narrow first, the least useful one goes.
+    expect(keys(fitColumns(cols, {}, 1000))).toEqual(["name", "size", "status", "progress", "speed", "eta", "added"]);
+    expect(keys(fitColumns(cols, {}, 838))).not.toContain("added");
+    expect(keys(fitColumns(cols, {}, 480))).toEqual(["name", "progress"]);
+    // Columns the user widened give way too.
+    const wide = fitColumns(cols, { progress: 400 }, 900);
+    expect(minRowWidth(wide.cols, wide.widths)).toBeLessThanOrEqual(900);
+  });
 });
 
 describe("present", () => {
+  it("starts the per-download limit at the saved rate and clears it when switched off (#346)", () => {
+    expect(toggledSpeedLimit(true, 800 * 1024)).toBe(800 * 1024);
+    expect(toggledSpeedLimit(false, 800 * 1024)).toBe(0);
+  });
+  it("falls back to 2 MB/s when the saved rate is unlimited or unavailable", () => {
+    expect(toggledSpeedLimit(true, 0)).toBe(2 * 1024 * 1024);
+    expect(toggledSpeedLimit(true, undefined)).toBe(2 * 1024 * 1024);
+  });
   it("status and progress", () => {
     expect(statusView(item({ status: "failed", error: "403 Forbidden" })).detail).toBe("403 Forbidden");
     expect(statusView(item(), { id: "a", status: "paused", downloaded: 1, speed: 0, connections: 0 }).label).toBe("Paused");
     expect(progressOf(item()).fraction).toBe(0.25);
     expect(progressOf(item({ size: null })).fraction).toBeNull();
     expect(progressOf(item({ status: "completed", size: null })).pct).toBe(100);
+  });
+  it("leaves the Missing filter to the file check (#225)", () => {
+    expect(matchesFilter("completed", "missing")).toBe(false);
+    expect(statusView(item({ status: "completed" }))).toMatchObject({ label: "Completed", tone: "success", icon: "status-completed" });
   });
   it("filters", () => {
     expect(matchesFilter("downloading", "active")).toBe(true);
@@ -113,6 +179,17 @@ describe("present", () => {
     const t = middleTruncate("a-very-long-file-name-that-keeps-going-and-going.tar.gz", 30);
     expect(t.length).toBeLessThanOrEqual(30);
     expect(t.endsWith(".gz")).toBe(true);
+  });
+});
+
+describe("own folder for a download (#223)", () => {
+  it("names it after the file, without the extension", async () => {
+    const { ownFolderName } = await import("./paths");
+    expect(ownFolderName("Example.zip")).toBe("Example");
+    expect(ownFolderName("archive.tar.gz")).toBe("archive.tar");
+    expect(ownFolderName("README")).toBe("README");
+    expect(ownFolderName("Notes. .txt")).toBe("Notes");
+    expect(ownFolderName(".zip")).toBe(".zip");
   });
 });
 

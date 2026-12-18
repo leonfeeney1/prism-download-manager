@@ -2,7 +2,9 @@
 //!
 //! * Windows: the file is marked sparse (`FSCTL_SET_SPARSE`) before `set_len`, so writes at far
 //!   offsets do not trigger NTFS zero-filling from the valid-data length. The flag is cleared
-//!   (best effort) once the file is complete.
+//!   (best effort) only once the file is complete: clearing it on a part file makes NTFS
+//!   allocate and zero every range not downloaded yet, in one call (#70: minutes of disk
+//!   writes after Pause on a 10 GB file).
 //! * Linux: `fallocate` reserves the space (falls back to `set_len` when unsupported).
 //! * Elsewhere: `set_len` (sparse on APFS/most Unix file systems).
 
@@ -91,7 +93,8 @@ pub(crate) fn set_sparse(file: &File, sparse: bool) -> io::Result<()> {
     }
 }
 
-/// Clears the sparse flag after completion (cosmetic; best effort).
+/// Clears the sparse flag of a complete file (cosmetic; best effort). Never on a part file that
+/// is paused or kept: NTFS would write zeros over every range still missing.
 pub(crate) fn finish_file(file: &File) {
     #[cfg(windows)]
     {
@@ -166,6 +169,23 @@ pub(crate) fn check_free_space(dir: &Path, needed: u64) -> Result<(), EngineErro
         Ok(available) if available < needed => Err(EngineError::NoSpace { needed, available }),
         _ => Ok(()),
     }
+}
+
+/// What the volume still has to provide to finish a resumed part file of `total` bytes with
+/// `remaining` bytes missing. Space the file already holds is not needed again: on Linux
+/// `fallocate` reserved the whole size when the download started, so a 200 GB file that is half
+/// done needs nothing more, not another 100 GB (#207). Sparse files hold only what was written.
+pub(crate) fn space_needed(file: &File, total: u64, remaining: u64) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = file.metadata() {
+            let held = meta.blocks().saturating_mul(512);
+            return remaining.min(total.saturating_sub(held));
+        }
+    }
+    let _ = (file, total);
+    remaining
 }
 
 /// Moves `from` to `to`, replacing `to` if it exists (atomic on the same volume).
@@ -248,6 +268,26 @@ mod tests {
         std::fs::write(dir.path().join("z"), b"1").unwrap();
         assert!(rename_no_replace(&dir.path().join("z"), &other).unwrap());
         assert!(other.exists());
+    }
+
+    #[test]
+    fn a_resumed_file_needs_only_the_space_it_does_not_hold_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = 8 << 20;
+        let f = create_part_file(&dir.path().join("x.prismpart"), Some(size), true).unwrap();
+        write_all_at(&f, &[1u8; 1 << 20], 0).unwrap();
+        f.sync_all().unwrap();
+        let remaining = size - (1 << 20);
+        let needed = space_needed(&f, size, remaining);
+        assert!(needed <= remaining);
+        // Linux reserved the whole file up front (#207): nothing more is needed. The sparse file
+        // on Windows holds only the written megabyte and needs the rest. (APFS reports the file
+        // as fully allocated: nothing more there either.)
+        if cfg!(target_os = "linux") {
+            assert_eq!(needed, 0);
+        } else if cfg!(windows) {
+            assert_eq!(needed, remaining);
+        }
     }
 
     #[test]

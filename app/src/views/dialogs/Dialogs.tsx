@@ -2,16 +2,17 @@ import { useEffect, useState } from "react";
 import { Checkbox, Field, RateField, Segmented, Select, Stepper, TextArea, TextField } from "../../components/Controls";
 import { Modal } from "../../components/Modal";
 import { FileTile } from "../../components/Visuals";
-import { Icon } from "../../design/icons";
+import { Icon, type IconName } from "../../design/icons";
 import { actions } from "../../lib/actions";
 import { api, type ItemPatch } from "../../lib/api";
 import { formatBytes } from "../../lib/format";
 import { t, tr } from "../../lib/i18n";
-import { categoryIcon, displayName } from "../../lib/present";
-import { useApp } from "../../lib/store";
+import { CATEGORY_ICON_CHOICES, categoryIcon, displayName } from "../../lib/present";
+import { useApp, useCategoriesShown } from "../../lib/store";
 import type { Category } from "../../lib/types";
 import { attempt, toast, useUi } from "../../lib/ui";
 import { pickFolder } from "../../lib/win";
+import { propertiesTitle, showInFolderLabel } from "../../lib/platform";
 
 /** Renders whichever small in-window dialog is open. */
 export function Dialogs() {
@@ -25,6 +26,8 @@ export function Dialogs() {
       <BatchDialog open={dialog?.kind === "batch"} onClose={close} />
       <SpeedLimitDialog ids={dialog?.kind === "speedLimit" ? dialog.ids : null} onClose={close} />
       <RefreshUrlDialog id={dialog?.kind === "refreshUrl" ? dialog.id : null} onClose={close} />
+      <RedownloadDialog ids={dialog?.kind === "redownload" ? dialog.ids : null} onClose={close} />
+      <ArchivePasswordDialog id={dialog?.kind === "archivePassword" ? dialog.id : null} onClose={close} />
     </>
   );
 }
@@ -40,8 +43,10 @@ function CategoryDialog({ open, category, onClose }: { open: boolean; category?:
   const [name, setName] = useState("");
   const [exts, setExts] = useState("");
   const [dir, setDir] = useState("");
+  const [icon, setIcon] = useState<IconName>("custom-folder");
   useEffect(() => {
     if (!open) return;
+    setIcon(category ? categoryIcon(category) : "custom-folder");
     setName(category?.name ?? "");
     setExts(category?.extensions.join(" ") ?? "");
     setDir(category?.saveDir ?? "");
@@ -50,9 +55,10 @@ function CategoryDialog({ open, category, onClose }: { open: boolean; category?:
     if (!name.trim()) return;
     const cats = useApp.getState().categories;
     const c: Category = {
-      id: category?.id ?? (name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-") || `cat-${Date.now()}`),
+      id: category?.id ?? "", // The core assigns an ID when creating a category.
       name: name.trim(),
-      icon: category?.icon ?? "custom-folder",
+      // A built-in category left on its own icon keeps the core's name for it.
+      icon: category && icon === categoryIcon({ id: category.id, builtin: category.builtin }) ? category.icon : icon,
       extensions: exts.split(/[\s,;]+/).map((e) => e.replace(/^\./, "").toLowerCase()).filter(Boolean),
       saveDir: dir.trim() || null,
       builtin: category?.builtin ?? false,
@@ -100,6 +106,15 @@ function CategoryDialog({ open, category, onClose }: { open: boolean; category?:
       <Field label={t("Name")}>
         <TextField value={name} onChange={setName} label={t("Category name")} placeholder={t("e.g. Fonts")} autoFocus onEnter={save} />
       </Field>
+      <Field label={t("Icon")}>
+        <div className="iconpick" role="radiogroup" aria-label={t("Icon")}>
+          {CATEGORY_ICON_CHOICES.map((n) => (
+            <button key={n} type="button" role="radio" aria-checked={icon === n} aria-label={n} className={`iconpick__btn${icon === n ? " on" : ""}`} onClick={() => setIcon(n)}>
+              <Icon name={n} size={16} />
+            </button>
+          ))}
+        </div>
+      </Field>
       <Field label={t("File extensions")} hint={t("Separated by spaces. New downloads with these extensions go to this category.")}>
         <TextField value={exts} onChange={setExts} label={t("Extensions")} placeholder="ttf otf woff2" mono />
       </Field>
@@ -120,6 +135,7 @@ function CategoryDialog({ open, category, onClose }: { open: boolean; category?:
 function PropertiesDialog({ id, onClose }: { id: string | null; onClose: () => void }) {
   const item = useApp((s) => (id ? s.items[id] : undefined));
   const categories = useApp((s) => s.categories);
+  const showCats = useCategoriesShown();
   const maxConn = useApp((s) => s.settings?.downloads.maxConnections ?? 32);
   const [f, setF] = useState<Required<Pick<ItemPatch, "fileName" | "saveDir" | "description" | "category" | "connections" | "url">> & { checksum: string; username: string; password: string }>({
     fileName: "",
@@ -163,12 +179,12 @@ function PropertiesDialog({ id, onClose }: { id: string | null; onClose: () => v
       open={!!id}
       onClose={onClose}
       width={560}
-      title={t("Properties")}
+      title={propertiesTitle()}
       icon={<FileTile item={item} size={24} thumbWidth={36} />}
       footer={
         <>
           <button type="button" className="btn btn--ghost" onClick={() => actions.reveal(item.id)}>
-            <Icon name="folder-open" size={15} /> {t("Show in folder")}
+            <Icon name="folder-open" size={15} /> {showInFolderLabel()}
           </button>
           <span className="spacer" />
           <button type="button" className="btn btn--ghost" onClick={onClose}>
@@ -195,9 +211,11 @@ function PropertiesDialog({ id, onClose }: { id: string | null; onClose: () => v
         </div>
       </Field>
       <div className="row2">
-        <Field label={t("Category")}>
-          <Select value={f.category} label={t("Category")} onChange={(v) => set("category", v)} options={categories.map((c) => ({ value: c.id, label: displayName(c.name), icon: categoryIcon(c) }))} />
-        </Field>
+        {showCats && (
+          <Field label={t("Category")}>
+            <Select value={f.category} label={t("Category")} onChange={(v) => set("category", v)} options={categories.map((c) => ({ value: c.id, label: displayName(c.name), icon: categoryIcon(c) }))} />
+          </Field>
+        )}
         <Field label={t("Connections")}>
           <Stepper value={f.connections} min={1} max={maxConn} label={t("connections")} onChange={(v) => set("connections", v)} />
         </Field>
@@ -221,6 +239,45 @@ function PropertiesDialog({ id, onClose }: { id: string | null; onClose: () => v
 }
 
 // ---------------------------------------------------------------------------------------
+
+/** "Download again" for finished downloads whose file is still on disk: the new download replaces it. */
+function RedownloadDialog({ ids, onClose }: { ids: string[] | null; onClose: () => void }) {
+  const first = useApp((s) => (ids ? s.items[ids[0]] : undefined));
+  const n = ids?.length ?? 0;
+  const run = () => {
+    if (!ids) return;
+    onClose();
+    actions.redownload(ids);
+  };
+  return (
+    <Modal
+      open={!!ids}
+      onClose={onClose}
+      width={440}
+      title={t("Download again?")}
+      icon={<Icon name="download-again" size={18} className="text-accent" />}
+      initialFocus="[data-autofocus]"
+      footer={
+        <>
+          <span className="spacer" />
+          <button type="button" className="btn btn--ghost" onClick={onClose}>
+            {t("Cancel")}
+          </button>
+          <button type="button" className="btn btn--primary" data-autofocus onClick={run}>
+            <Icon name="download-again" size={15} />
+            {t("Download again")}
+          </button>
+        </>
+      }
+    >
+      <p className="dialog-text">
+        {n === 1
+          ? t("“{name}” downloads again from the start, and the new file replaces the one on disk.", { name: first?.fileName ?? "" })
+          : t("{count} downloads start again from the beginning, and the new files replace the ones on disk.", { count: n })}
+      </p>
+    </Modal>
+  );
+}
 
 function DeleteDialog({ state, onClose }: { state: { ids: string[]; trash: boolean; withFiles?: boolean } | null; onClose: () => void }) {
   const useTrash = useApp((s) => s.settings?.general.useTrash ?? true);
@@ -466,6 +523,57 @@ function RefreshUrlDialog({ id, onClose }: { id: string | null; onClose: () => v
       </Field>
       <Field label={t("New address")}>
         <TextField value={url} onChange={setUrl} label={t("New address")} mono icon="link" placeholder="https://…" autoFocus onEnter={save} />
+      </Field>
+    </Modal>
+  );
+}
+
+// ---------------------------------------------------------------------------------------
+
+/** "Enter password…" for an archive none of the saved passwords opens (#339). */
+function ArchivePasswordDialog({ id, onClose }: { id: string | null; onClose: () => void }) {
+  const item = useApp((s) => (id ? s.items[id] : undefined));
+  const [password, setPassword] = useState("");
+  const [remember, setRemember] = useState(false);
+  const [wrong, setWrong] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setPassword("");
+    setWrong(false);
+  }, [id]);
+  const save = async () => {
+    if (!item || !password || busy) return;
+    setBusy(true);
+    const ok = await actions.extract(item.id, password, remember);
+    setBusy(false);
+    if (ok) onClose();
+    else setWrong(true);
+  };
+  return (
+    <Modal
+      open={!!item}
+      onClose={onClose}
+      width={440}
+      title={t("Archive password")}
+      icon={<Icon name="key" size={18} className="text-accent" />}
+      footer={
+        <>
+          <Checkbox checked={remember} onChange={setRemember}>
+            {t("Remember this password")}
+          </Checkbox>
+          <span className="spacer" />
+          <button type="button" className="btn btn--ghost" onClick={onClose}>
+            {t("Cancel")}
+          </button>
+          <button type="button" className="btn btn--primary" disabled={!password || busy} onClick={save}>
+            {busy ? t("Extracting…") : t("Extract")}
+          </button>
+        </>
+      }
+    >
+      <p className="dialog-text">{t("{name} is protected by a password.", { name: item?.fileName ?? "" })}</p>
+      <Field label={t("Password")} hint={wrong ? t("That password didn’t fit. Try another one.") : undefined}>
+        <TextField value={password} onChange={(v) => { setPassword(v); setWrong(false); }} label={t("Password")} type="password" icon="key" invalid={wrong} autoFocus onEnter={save} />
       </Field>
     </Modal>
   );

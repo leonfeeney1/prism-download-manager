@@ -201,6 +201,42 @@ pub async fn confirm_video(core: State<'_, Core>, decision: VideoDecision) -> Cm
     core.confirm_video(decision).map(|v| v.len()).map_err(err)
 }
 
+/// Finished downloads whose file is gone from its folder (#225).
+#[tauri::command]
+pub async fn missing_files(core: State<'_, Core>) -> CmdResult<Vec<String>> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.missing_files())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Settings › Statistics.
+#[tauri::command]
+pub async fn statistics(core: State<'_, Core>) -> CmdResult<prism_core::stats::Statistics> {
+    core.statistics().map_err(err)
+}
+
+#[tauri::command]
+pub async fn clear_statistics(core: State<'_, Core>) -> CmdResult<()> {
+    core.clear_statistics().map_err(err)
+}
+
+#[tauri::command]
+pub async fn set_pinned(core: State<'_, Core>, ids: Vec<String>, pinned: bool) -> CmdResult<()> {
+    core.set_pinned(&ids, pinned);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn video_file_exists(
+    core: State<'_, Core>,
+    save_dir: Option<PathBuf>,
+    file_name: String,
+    audio: bool,
+) -> CmdResult<bool> {
+    Ok(core.video_file_exists(save_dir, &file_name, audio))
+}
+
 #[tauri::command]
 pub async fn cancel_video(core: State<'_, Core>, id: String) -> CmdResult<()> {
     core.cancel_video(&id);
@@ -227,6 +263,33 @@ pub async fn inspect_torrent(
     source: prism_torrent::TorrentSource,
 ) -> CmdResult<prism_torrent::TorrentMeta> {
     core.inspect_torrent(source)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TorrentFiles {
+    meta: prism_torrent::TorrentMeta,
+    selected: Vec<usize>,
+}
+
+#[tauri::command]
+pub async fn torrent_files(core: State<'_, Core>, id: String) -> CmdResult<TorrentFiles> {
+    let (meta, selected) = core
+        .torrent_files(&id)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(TorrentFiles { meta, selected })
+}
+
+#[tauri::command]
+pub async fn set_torrent_files(
+    core: State<'_, Core>,
+    id: String,
+    files: Vec<usize>,
+) -> CmdResult<()> {
+    core.set_torrent_files(&id, files)
         .await
         .map_err(|e| format!("{e:#}"))
 }
@@ -531,6 +594,34 @@ pub async fn open_item(core: State<'_, Core>, app: AppHandle, id: String) -> Cmd
         .map_err(err)
 }
 
+/// "Extract" (the Download complete window, the list's "Extract here", "Enter password", #56,
+/// #339): a finished archive goes into a new folder beside it, which opens when `open` says so.
+/// `password` is tried instead of the saved ones and kept when `remember` is set and it fits.
+/// What went wrong comes back as `reason` ("needsPassword", "missingParts", …), not an error.
+#[tauri::command]
+pub async fn extract_item(
+    core: State<'_, Core>,
+    app: AppHandle,
+    id: String,
+    password: Option<String>,
+    remember: Option<bool>,
+    open: Option<bool>,
+) -> CmdResult<prism_core::manager::ExtractOutcome> {
+    let core = core.inner().clone();
+    let out = core
+        .extract_item(&id, password, remember.unwrap_or(false))
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if open.unwrap_or(true)
+        && let Some(dir) = &out.folder
+    {
+        app.opener()
+            .open_path(dir.to_string_lossy(), None::<&str>)
+            .map_err(err)?;
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn reveal_item(core: State<'_, Core>, app: AppHandle, id: String) -> CmdResult<()> {
     let item = core.item(&id).ok_or("unknown item")?;
@@ -543,6 +634,143 @@ pub async fn reveal_item(core: State<'_, Core>, app: AppHandle, id: String) -> C
             .open_path(item.save_dir.to_string_lossy(), None::<&str>)
             .map_err(err)
     }
+}
+
+/// Start a native OS drag carrying the finished file, so it can be dropped into
+/// WhatsApp, a chat, an e-mail or any folder in Explorer/Finder. Must be called
+/// while the mouse button is still down (from the webview's `dragstart`).
+#[tauri::command]
+pub async fn start_file_drag(
+    core: State<'_, Core>,
+    window: tauri::WebviewWindow,
+    id: String,
+) -> CmdResult<()> {
+    let item = core.item(&id).ok_or("unknown item")?;
+    let path = item.path();
+    if !path.exists() {
+        return Err("file not found".into());
+    }
+    start_native_drag(window, core.inner().clone(), vec![(id, path)]).await
+}
+
+/// Drags finished downloads out of the main list (#245): the files of `ids` that are finished and
+/// still there. Like [`start_file_drag`], called from the webview's `dragstart`.
+#[tauri::command]
+pub async fn start_files_drag(
+    core: State<'_, Core>,
+    window: tauri::WebviewWindow,
+    ids: Vec<String>,
+) -> CmdResult<()> {
+    let files: Vec<(String, PathBuf)> = ids
+        .iter()
+        .filter_map(|id| core.item(id))
+        .filter(|item| item.status == prism_core::model::Status::Completed)
+        .map(|item| (item.id.clone(), item.path()))
+        .filter(|(_, path)| path.exists())
+        .collect();
+    if files.is_empty() {
+        return Err("file not found".into());
+    }
+    start_native_drag(window, core.inner().clone(), files).await
+}
+
+/// Ends when the drag has started (macOS) or the file was dropped (Windows), with the reason
+/// when it couldn't start: it used to fail without a word (#245).
+///
+/// Windows (#355): the files can be moved as well as copied, as Explorer decides (it moves
+/// within a drive, copies to another; Shift and Ctrl choose). A download whose file was moved
+/// follows it to its new folder (see `dragged`). macOS copies.
+#[cfg(any(windows, target_os = "macos"))]
+async fn start_native_drag(
+    window: tauri::WebviewWindow,
+    core: Core,
+    files: Vec<(String, PathBuf)>,
+) -> CmdResult<()> {
+    const DRAG_ICON: &[u8] = include_bytes!("../icons/64x64.png");
+    let target = window.clone();
+    let paths: Vec<PathBuf> = files.iter().map(|(_, path)| path.clone()).collect();
+    #[cfg(windows)]
+    let (mode, on_drop) = {
+        let app = window.app_handle().clone();
+        let dragged = crate::dragged::dragged(files);
+        let on_drop = move |result: drag::DragResult, _cursor: drag::CursorPosition| {
+            if matches!(result, drag::DragResult::Moved) {
+                crate::dragged::follow(app.clone(), core.clone(), dragged.clone());
+            }
+        };
+        (drag::DragMode::CopyOrMove, on_drop)
+    };
+    #[cfg(not(windows))]
+    let (mode, on_drop) = {
+        let _ = (core, files);
+        (
+            drag::DragMode::Copy,
+            |_result: drag::DragResult, _cursor: drag::CursorPosition| {},
+        )
+    };
+    let (done, outcome) = tokio::sync::oneshot::channel::<CmdResult<()>>();
+    // OLE DoDragDrop (Windows) and NSDraggingSession (macOS) both have to run on the UI thread.
+    window
+        .run_on_main_thread(move || {
+            // Windows: DoDragDrop started with the button already let go (a quick flick, the
+            // call came late) waits for the next mouse move and the window stops responding
+            // until then; that move would also drop the file wherever the pointer is.
+            #[cfg(windows)]
+            if !mouse_button_down() {
+                tracing::debug!("file drag: the mouse button is up, nothing to drag");
+                let _ = done.send(Ok(()));
+                return;
+            }
+            // The drag library unwraps when Windows can't make the shell's data for a file: a
+            // panic here would end the app (#245), so it ends only the drag (the log has it).
+            let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drag::start_drag(
+                    &target,
+                    drag::DragItem::Files(paths),
+                    drag::Image::Raw(DRAG_ICON.to_vec()),
+                    on_drop,
+                    drag::Options {
+                        mode,
+                        ..Default::default()
+                    },
+                )
+            }));
+            let result = match started {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => {
+                    tracing::warn!("file drag failed: {e}");
+                    Err(e.to_string())
+                }
+                Err(_) => {
+                    tracing::error!("file drag failed: the drag library panicked");
+                    Err("the system could not hand the file over for dragging".into())
+                }
+            };
+            let _ = done.send(result);
+        })
+        .map_err(err)?;
+    // No answer: the app is closing, there is nothing to tell.
+    outcome.await.unwrap_or(Ok(()))
+}
+
+/// Whether a mouse button is held. Physical buttons: with swapped buttons the primary one is
+/// the right one, so either counts.
+#[cfg(windows)]
+fn mouse_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
+    // The high bit (a negative value) means "down now".
+    unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 || GetAsyncKeyState(VK_RBUTTON as i32) < 0 }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+async fn start_native_drag(
+    _window: tauri::WebviewWindow,
+    _core: Core,
+    _files: Vec<(String, PathBuf)>,
+) -> CmdResult<()> {
+    Err("dragging files out is not supported on this platform yet".into())
 }
 
 #[tauri::command]
@@ -565,6 +793,19 @@ pub async fn assign_to_queue(
 ) -> CmdResult<()> {
     core.assign_to_queue(&ids, queue_id);
     Ok(())
+}
+
+/// Returns `[moved, kept]`.
+#[tauri::command]
+pub async fn move_to_folder(
+    core: State<'_, Core>,
+    ids: Vec<String>,
+    dir: String,
+) -> CmdResult<(usize, usize)> {
+    let core = core.inner().clone();
+    tokio::task::spawn_blocking(move || core.move_to_folder(&ids, std::path::Path::new(&dir)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -776,6 +1017,55 @@ pub async fn open_browser(browser: String) -> CmdResult<()> {
 
 /// Opens Prism's Chrome Web Store page in `browser`, or in the default browser when that one
 /// can't be started.
+/// Linux: plays a sound through the system's player (Settings › Sounds' preview); elsewhere the
+/// window plays it itself.
+/// A sound file of the user's own, for the window to play (#67). Only the files chosen in
+/// Settings › Sounds are read, and only audio files of a sound's size.
+#[tauri::command]
+pub async fn read_sound_file(
+    core: State<'_, Core>,
+    path: String,
+) -> CmdResult<tauri::ipc::Response> {
+    const MAX: u64 = 8 * 1024 * 1024;
+    if !core.settings().sounds.is_custom_file(&path) {
+        return Err("not a chosen sound file".into());
+    }
+    let p = std::path::PathBuf::from(&path);
+    let ext = p
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if !prism_core::settings::SOUND_FILE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err("not an audio file".into());
+    }
+    let len = std::fs::metadata(&p).map_err(|e| e.to_string())?.len();
+    if len > MAX {
+        return Err("the sound file is too large".into());
+    }
+    let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn play_sound(
+    core: State<'_, Core>,
+    kind: String,
+    complete_sound: Option<String>,
+) -> CmdResult<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let s = core.settings().sounds;
+        let complete = complete_sound.unwrap_or(s.complete_sound.clone());
+        let custom = s
+            .custom_file(&kind, &complete)
+            .map(std::path::PathBuf::from);
+        crate::sound::play(&kind, &complete, s.volume, custom);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (core, kind, complete_sound);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn open_extension_store(app: AppHandle, browser: String) -> CmdResult<()> {
     if crate::integration::open_extension_store(&browser).is_ok() {
@@ -798,6 +1088,15 @@ pub async fn open_window(app: AppHandle, kind: String, id: Option<String>) -> Cm
     windows::open(&app, &kind, id.as_deref()).map_err(err)
 }
 
+/// Closes the calling window for good (a dialog; the main window has its own close request).
+#[tauri::command]
+pub async fn dispose_window(window: tauri::WebviewWindow) -> CmdResult<()> {
+    if window.label() != "main" {
+        windows::dispose(&window);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn toggle_mini(app: AppHandle) -> CmdResult<bool> {
     windows::toggle_mini(&app).map_err(err)
@@ -817,7 +1116,7 @@ pub async fn main_window_starts_visible(core: State<'_, Core>) -> CmdResult<bool
     use std::sync::atomic::Ordering;
     let background = crate::STARTED_IN_BACKGROUND.load(Ordering::Relaxed);
     Ok(crate::windows::MAIN_WANTED.load(Ordering::SeqCst)
-        || (!background && !core.settings().general.start_minimized))
+        || core.settings().general.starts_with_main_window(background))
 }
 
 /// Identifies this run of Prism, so a main window created again after a while in the tray can
@@ -849,6 +1148,12 @@ pub async fn remove_deleted_files(core: State<'_, Core>) -> CmdResult<usize> {
     Ok(core.remove_deleted_files().await)
 }
 
+/// "Remove finished downloads from the list after…" right after it's changed (#224).
+#[tauri::command]
+pub async fn remove_old_finished(core: State<'_, Core>) -> CmdResult<usize> {
+    Ok(core.remove_old_finished().await)
+}
+
 #[tauri::command]
 pub async fn show_main(app: AppHandle) -> CmdResult<()> {
     windows::show_main(&app);
@@ -858,8 +1163,15 @@ pub async fn show_main(app: AppHandle) -> CmdResult<()> {
 #[tauri::command]
 pub async fn set_autostart(app: AppHandle, enabled: bool) -> CmdResult<bool> {
     use tauri_plugin_autostart::ManagerExt;
+    if let Some(result) = crate::packaged::set_autostart(enabled) {
+        return result;
+    }
     let al = app.autolaunch();
     if enabled { al.enable() } else { al.disable() }.map_err(err)?;
+    #[cfg(target_os = "linux")]
+    if enabled {
+        crate::appimage::fix_autostart_entry(&app.package_info().name);
+    }
     al.is_enabled().map_err(err)
 }
 
@@ -891,5 +1203,7 @@ pub async fn clipboard_write(text: String) -> CmdResult<()> {
 
 #[tauri::command]
 pub async fn data_dir(app: AppHandle) -> CmdResult<PathBuf> {
-    Ok(app.state::<Core>().data_dir().to_path_buf())
+    Ok(crate::packaged::shown_data_dir(
+        app.state::<Core>().data_dir(),
+    ))
 }

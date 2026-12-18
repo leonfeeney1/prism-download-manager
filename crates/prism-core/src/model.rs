@@ -20,6 +20,8 @@ pub enum ItemKind {
     Dash,
     Video,
     Torrent,
+    /// A file another device sent with Prism Send: finished, never downloaded.
+    Received,
 }
 
 impl ItemKind {
@@ -31,6 +33,7 @@ impl ItemKind {
             ItemKind::Dash => "dash",
             ItemKind::Video => "video",
             ItemKind::Torrent => "torrent",
+            ItemKind::Received => "received",
         }
     }
 
@@ -41,6 +44,7 @@ impl ItemKind {
             "dash" => ItemKind::Dash,
             "video" => ItemKind::Video,
             "torrent" => ItemKind::Torrent,
+            "received" => ItemKind::Received,
             _ => ItemKind::Http,
         }
     }
@@ -215,6 +219,9 @@ pub struct DownloadItem {
     pub resume: Option<serde_json::Value>,
     /// Video job details (title, thumbnail, chosen format) for UI display.
     pub media: Option<MediaInfo>,
+    /// Kept in the list: "Remove completed" leaves it (#217).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 impl DownloadItem {

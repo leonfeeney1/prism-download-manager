@@ -27,10 +27,14 @@ mod backoff;
 mod bind;
 mod checksum;
 mod config;
+mod encoding;
 mod engine;
 mod error;
 pub mod filename;
 mod ftp;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing;
 mod hostlimits;
 mod http;
 mod job;
@@ -40,11 +44,13 @@ mod progress;
 mod request;
 mod resume;
 mod segmented;
+pub mod site;
 mod small;
 mod speed;
 mod storage;
 mod transfer;
 pub mod util;
+pub mod zone;
 
 pub use bind::detect_interfaces;
 pub use config::EngineConfig;

@@ -6,6 +6,7 @@ import {
   filenameFromUrl,
   isAttachment,
   isHandoffUrl,
+  isMagnetUrl,
   matchesExtension,
   matchesMime,
   siteMatches,
@@ -82,6 +83,19 @@ describe('decideCapture', () => {
     expect(decideCapture({ url: 'https://x.com/get?id=1', mime: 'video/mp4' }, S, ctx).capture).toBe(true);
     expect(decideCapture({ url: 'https://x.com/get?id=1', filename: 'a.r01' }, S, ctx).capture).toBe(true);
   });
+  it('lets a generic MIME type decide only for a name without an extension (#137)', () => {
+    const octet = 'application/octet-stream';
+    // A Discord attachment of a type that is not in the list stays in the browser.
+    expect(decideCapture({ url: 'https://cdn.discordapp.com/attachments/1/2/scene.blend', filename: 'scene.blend', mime: octet }, S, ctx).capture).toBe(false);
+    expect(decideCapture({ url: 'https://x.com/file', filename: 'notes.psd', mime: 'binary/octet-stream; charset=x' }, S, ctx).capture).toBe(false);
+    // A listed type is captured whatever the server calls it.
+    expect(decideCapture({ url: 'https://x.com/a.zip', filename: 'a.zip', mime: octet }, S, ctx).capture).toBe(true);
+    // No extension, or a script that serves the file: the type is all there is.
+    expect(decideCapture({ url: 'https://x.com/download?id=1', mime: octet }, S, ctx).capture).toBe(true);
+    expect(decideCapture({ url: 'https://x.com/get.php?id=1', mime: octet }, S, ctx).capture).toBe(true);
+    // A specific MIME type in the list still decides on its own.
+    expect(decideCapture({ url: 'https://x.com/a.weird', filename: 'a.weird', mime: 'application/zip' }, S, ctx).capture).toBe(true);
+  });
   it('leaves other types, blob/data URLs and POSTs to the browser', () => {
     expect(decideCapture({ url: 'https://x.com/a.html', mime: 'text/html' }, S, ctx).capture).toBe(false);
     expect(decideCapture({ ...base, url: 'blob:https://x.com/123' }, S, ctx).capture).toBe(false);
@@ -89,9 +103,23 @@ describe('decideCapture', () => {
     expect(decideCapture({ ...base, method: 'POST' }, S, ctx).reason).toMatch(/POST/);
     expect(isHandoffUrl('ftp://x/y.zip')).toBe(true);
   });
+  it('recognises magnet links for "Download with Prism" (#197)', () => {
+    expect(isMagnetUrl('magnet:?xt=urn:btih:abc&dn=x')).toBe(true);
+    expect(isMagnetUrl('MAGNET:?xt=urn:btih:abc')).toBe(true);
+    expect(isMagnetUrl('https://x.com/magnet:?xt=1')).toBe(false);
+    expect(isMagnetUrl('magnet:')).toBe(false);
+    expect(isMagnetUrl(undefined)).toBe(false);
+    // Still not a browser download the capture rules could take.
+    expect(decideCapture({ url: 'magnet:?xt=urn:btih:abc' }, S, ctx).capture).toBe(false);
+  });
   it('honours pause, bypass, disable, exclusions and minimum size', () => {
     expect(decideCapture(base, S, { paused: true, bypass: false }).capture).toBe(false);
     expect(decideCapture(base, S, { paused: false, bypass: true }).capture).toBe(false);
+    // Hold to capture (#191): the key turns around, and with no key it stays off.
+    const hold = { ...S, holdToCapture: true, bypassKey: 'alt' as const };
+    expect(decideCapture(base, hold, { paused: false, bypass: false }).capture).toBe(false);
+    expect(decideCapture(base, hold, { paused: false, bypass: true }).capture).toBe(true);
+    expect(decideCapture(base, { ...hold, bypassKey: 'none' }, { paused: false, bypass: false }).capture).toBe(true);
     expect(decideCapture(base, { ...S, captureEnabled: false }, ctx).capture).toBe(false);
     expect(decideCapture({ ...base, pageUrl: 'https://intranet.corp/x' }, { ...S, excludedSites: ['intranet.corp'] }, ctx).capture).toBe(false);
     expect(decideCapture(base, { ...S, excludedSites: ['example.com'] }, ctx).capture).toBe(false);
@@ -110,9 +138,19 @@ describe('settings normalization', () => {
     expect(s.extensions).toEqual(['ZIP', 'ISO', 'RAR']);
     expect(s.minSize).toBe(DEFAULT_SETTINGS.minSize);
     expect(s.bypassKey).toBe('alt');
+    expect(s.holdToCapture).toBe(false);
+    expect(normalizeSettings({ holdToCapture: true }).holdToCapture).toBe(true);
     expect(s.mimeTypes).toEqual(['video/']);
     expect(s.showVideoButton).toBe(true);
     expect(normalizeState(null).settingsSource).toBe('app');
     expect(normalizeState({ settingsSource: 'local', paused: true }).paused).toBe(true);
+  });
+
+  it('keeps the video button style the app sends (#215)', () => {
+    expect(normalizeSettings({}).videoButtonStyle).toBe('full');
+    expect(normalizeSettings({ videoButtonStyle: 'compact' }).videoButtonStyle).toBe('compact');
+    // An unknown style (a newer app) keeps the one in use.
+    const compact = normalizeSettings({ videoButtonStyle: 'compact' });
+    expect(normalizeSettings({ videoButtonStyle: 'huge' }, compact).videoButtonStyle).toBe('compact');
   });
 });

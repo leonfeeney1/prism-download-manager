@@ -46,6 +46,8 @@ pub struct VideoOptions {
     /// Proxy URL (`http://`, `https://`, `socks5://` ...) for yt-dlp and tool downloads.
     #[serde(deserialize_with = "empty_as_none")]
     pub proxy: Option<String>,
+    /// Hosts that skip [`Self::proxy`] (Settings → Proxy → Proxy bypass), see [`proxy_bypassed`].
+    pub proxy_bypass: Vec<String>,
     /// Use an ffmpeg found on PATH instead of downloading a managed copy.
     pub prefer_system_ffmpeg: bool,
     /// `-N` for yt-dlp fragment downloads.
@@ -54,6 +56,10 @@ pub struct VideoOptions {
     pub delete_temp_inputs: bool,
     /// Extra raw yt-dlp arguments appended before the URL (power users).
     pub extra_ytdlp_args: Vec<String>,
+    /// Codec preferred when a video has several at the same quality ("av1", "vp9", "h264");
+    /// `None` = Prism's usual order. See [`crate::choices::compute_choices_preferring`].
+    #[serde(deserialize_with = "empty_as_none")]
+    pub preferred_codec: Option<String>,
 }
 
 impl Default for VideoOptions {
@@ -66,12 +72,82 @@ impl Default for VideoOptions {
             cookies_from_browser: None,
             user_agent: None,
             proxy: None,
+            proxy_bypass: Vec::new(),
             prefer_system_ffmpeg: true,
             concurrent_fragments: 8,
             delete_temp_inputs: true,
             extra_ytdlp_args: Vec::new(),
+            preferred_codec: None,
         }
     }
+}
+
+/// Whether `host` is on a proxy bypass list: `*` (every host), `<local>` (a name without a
+/// dot), a pattern with `*` wildcards (`*.lan`, `192.168.*`), or a name, which also covers the
+/// names under it (`example.com` and `.example.com` both match `cdn.example.com`). Entries may
+/// carry a scheme or a port, as people paste them; case doesn't matter.
+pub fn proxy_bypassed(host: &str, list: &[String]) -> bool {
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    list.iter()
+        .flat_map(|e| e.split([',', ';', ' ', '\n', '\r', '\t']))
+        .filter_map(|e| {
+            let e = e.trim().to_ascii_lowercase();
+            let e = e.split_once("://").map_or(e.as_str(), |(_, rest)| rest);
+            let e = e.split('/').next().unwrap_or_default();
+            // A port, but not the colons of an IPv6 address.
+            let e = match e.rsplit_once(':') {
+                Some((name, port))
+                    if !name.contains(':') && port.chars().all(|c| c.is_ascii_digit()) =>
+                {
+                    name
+                }
+                _ => e,
+            };
+            let e = e
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.');
+            (!e.is_empty()).then(|| e.to_string())
+        })
+        .any(|e| match e.as_str() {
+            "*" => true,
+            "<local>" => !host.contains('.') && !host.contains(':'),
+            p if p.contains('*') => wildcard_match(p, &host),
+            p => {
+                let name = p.trim_start_matches('.');
+                host == name || host.ends_with(&format!(".{name}"))
+            }
+        })
+}
+
+/// `*` matches any run of characters (none included); everything else matches itself.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
 }
 
 /// Request context captured by the browser extension for the page.
@@ -162,6 +238,33 @@ pub struct VideoInfo {
     pub choices: Vec<Choice>,
     /// Every playable format is DRM protected.
     pub has_drm: bool,
+    // For the file name template (`%(artist)s`, …; see [`crate::template`]).
+    /// The uploader's handle or id (`@BlenderOfficial`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploader_id: Option<String>,
+    /// Music: yt-dlp's `artist` (or its `artists`, joined with `, `).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+    /// yt-dlp's `creator` (or its `creators`, joined with `, `).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    /// `Youtube`, `Vimeo`, … (`extractor` is the lower-case name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extractor_key: Option<String>,
+    /// The playlist the video was picked from. yt-dlp gives none for a single video's page, so
+    /// whoever knows the playlist fills these in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_title: Option<String>,
+    /// 1-based place in that playlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_index: Option<u32>,
+    /// The last place picked from it: `%(playlist_index)s` is as wide (`01` … `12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_playlist_index: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -411,6 +514,17 @@ impl Default for SponsorBlockOptions {
     }
 }
 
+/// Format of the subtitle files kept next to a video.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleFiles {
+    /// SubRip, which almost every player reads (KMPlayer doesn't read WebVTT, #108).
+    #[default]
+    Srt,
+    /// As the site serves them (usually WebVTT).
+    Original,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OutputOptions {
@@ -431,6 +545,8 @@ pub struct OutputOptions {
     pub translate_subtitles: bool,
     /// Keep subtitle files next to the output.
     pub write_subtitles: bool,
+    /// Format of those files.
+    pub subtitle_format: SubtitleFiles,
     pub embed_thumbnail: bool,
     pub write_thumbnail: bool,
     pub embed_metadata: bool,
@@ -454,6 +570,7 @@ impl Default for OutputOptions {
             auto_subtitles: false,
             translate_subtitles: false,
             write_subtitles: false,
+            subtitle_format: SubtitleFiles::Srt,
             embed_thumbnail: true,
             write_thumbnail: false,
             embed_metadata: true,
@@ -595,7 +712,25 @@ pub(crate) struct RawInfo {
     #[serde(deserialize_with = "lenient_string")]
     pub uploader: Option<String>,
     #[serde(deserialize_with = "lenient_string")]
+    pub uploader_id: Option<String>,
+    #[serde(deserialize_with = "lenient_string")]
     pub channel: Option<String>,
+    #[serde(deserialize_with = "lenient_string")]
+    pub artist: Option<String>,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub artists: Vec<String>,
+    #[serde(deserialize_with = "lenient_string")]
+    pub album: Option<String>,
+    #[serde(deserialize_with = "lenient_string")]
+    pub track: Option<String>,
+    #[serde(deserialize_with = "lenient_string")]
+    pub creator: Option<String>,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub creators: Vec<String>,
+    #[serde(deserialize_with = "lenient_string")]
+    pub playlist_title: Option<String>,
+    #[serde(deserialize_with = "lenient_f64")]
+    pub playlist_index: Option<f64>,
     #[serde(deserialize_with = "lenient_f64")]
     pub duration: Option<f64>,
     #[serde(deserialize_with = "lenient_string")]
@@ -998,6 +1133,9 @@ impl RawInfo {
         let is_live = self.is_live.unwrap_or(false)
             || matches!(live_status.as_deref(), Some("is_live" | "is_upcoming"));
         let id = self.id.clone().unwrap_or_default();
+        let extractor_key = self.extractor_key.clone();
+        let artist = self.artist.clone().or_else(|| joined(&self.artists));
+        let creator = self.creator.clone().or_else(|| joined(&self.creators));
         let mut info = VideoInfo {
             title: self.title.or(self.fulltitle).unwrap_or_else(|| id.clone()),
             id,
@@ -1016,10 +1154,29 @@ impl RawInfo {
             formats,
             choices: Vec::new(),
             has_drm,
+            uploader_id: self.uploader_id,
+            artist,
+            album: self.album,
+            track: self.track,
+            creator,
+            extractor_key,
+            playlist_title: self.playlist_title,
+            playlist_index: to_u32(self.playlist_index).filter(|i| *i > 0),
+            last_playlist_index: None,
         };
         info.choices = crate::choices::compute_choices(&info, Container::Mp4);
         info
     }
+}
+
+/// yt-dlp's list fields (`artists`, `creators`) as its old single ones give them.
+fn joined(list: &[String]) -> Option<String> {
+    let names: Vec<&str> = list
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Parse `yt-dlp -J` output into a [`Probe`].

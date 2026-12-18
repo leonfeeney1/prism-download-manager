@@ -7,8 +7,11 @@ members = [
   "crates/prism-testserver",
   "crates/prism-video",
   "crates/prism-torrent",
+  "crates/prism-send",
   "app/src-tauri",
 ]
+# Patched third-party crates (see their Cargo.toml), built as dependencies only.
+exclude = ["vendor/drag", "vendor/unrar"]
 
 [workspace.package]
 version = "1.6.1"
@@ -51,3 +54,9 @@ opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[patch.crates-io]
+# Dragging files from network shares on Windows (#245): drag-rs pull request #101.
+drag = { path = "vendor/drag" }
+# Split RAR archives: no read past the end of the next part's name (see its Cargo.toml).
+unrar = { path = "vendor/unrar" }
