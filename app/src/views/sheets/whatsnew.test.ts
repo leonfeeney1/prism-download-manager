@@ -11,7 +11,9 @@ describe("What's new after an update", () => {
     expect(bringsNews("1.3.4")).toBe(true);
     expect(bringsNews("1.3.5")).toBe(true);
     expect(bringsNews("1.4.0")).toBe(true);
-    // From 1.4.1 to a release of fixes alone: nothing new to show.
-    expect(bringsNews("1.4.1")).toBe(false);
+    // Fork: 1.7.0 brings the upstream sync, so updating from 1.6.1 opens it.
+    expect(bringsNews("1.6.1")).toBe(true);
+    // From 1.7.0 to a release of fixes alone: nothing new to show.
+    expect(bringsNews("1.7.0")).toBe(false);
   });
 });

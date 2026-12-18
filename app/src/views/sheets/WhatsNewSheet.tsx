@@ -27,6 +27,41 @@ type Change = {
  * where they're shown; `since` is the version that brought it; `credit` is the contributor's handle.
  */
 const CHANGES: Change[] = [
+  // 1.7.0 (fork): synced with upstream 1.4.1
+  {
+    since: "1.7.0",
+    icon: "send",
+    title: tk("Prism Send (beta)"),
+    body: tk("Send files, folders and text to phones and computers on the same Wi-Fi, straight from your downloads. Send faster with Prism."),
+    action: "send",
+  },
+  {
+    since: "1.7.0",
+    icon: "file-archive",
+    title: tk("Archives unpack themselves"),
+    body: tk("ZIP, 7z, RAR and tar files can be extracted when they finish, with your saved passwords."),
+    action: "downloads",
+  },
+  {
+    since: "1.7.0",
+    icon: "terminal",
+    title: tk("MCP & CLI"),
+    body: tk("Download files, videos and magnet links, follow downloads and wait for them, pause, resume, take them off the list, start queues, set a speed limit and read statistics."),
+    action: "automation",
+  },
+  {
+    since: "1.7.0",
+    icon: "stats",
+    title: tk("Statistics"),
+    body: tk("Statistics can skip the sites you list."),
+    action: "statistics",
+  },
+  {
+    since: "1.7.0",
+    icon: "bolt",
+    title: tk("Faster from slow-starting servers"),
+    body: tk("Downloads from Real-Debrid and similar hosts speed up as they go, instead of staying slow."),
+  },
   {
     since: "1.4.1",
     icon: "bolt",
