@@ -24,6 +24,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bundles: deb,rpm,appimage
     runs-on: ${{ matrix.os }}
+    env:
+      # Static CRT on Windows: the vendored unrar C++ code otherwise needs
+      # msvcp140.dll at runtime, which fresh Windows installs do not have
+      # (1.7.0 would not open there). cc picks /MT up from crt-static too.
+      RUSTFLAGS: ${{ matrix.name == 'windows-x64' && '-C target-feature=+crt-static' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

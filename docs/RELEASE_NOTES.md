@@ -1,3 +1,13 @@
+# Prism 1.7.1 — Windows startup fix.
+
+## What's new in 1.7.1
+
+* **Fixed: Prism would not open on some Windows PCs.** 1.7.0 needed the Microsoft C++
+  runtime (msvcp140.dll) because of the new RAR extraction code, and fresh Windows
+  installs do not have it. The Windows build now carries the runtime inside the app,
+  so it opens everywhere with nothing extra to install. If 1.7.0 will not open for you,
+  install this version over it.
+
 # Prism 1.7.0 — Fork release: synced with upstream 1.4.1.
 
 A fast, open-source download manager for Windows, Linux and macOS, with browser integration
